@@ -1,9 +1,10 @@
 """GUI-agnostic POSTFLOP off-path detection + cleaning (per-combo, board-aware,
-STREET-AWARE).
+STREET-AWARE, SHOW-RESIDUAL).
 
-This module is the postflop analogue of :mod:`poker_solver.preflop_offpath`.
-Where the preflop module works on per-HAND-CLASS line projections, the
-postflop solver emits a per-(history, CONCRETE-COMBO) strategy
+This module is the postflop analogue of :mod:`poker_solver.preflop_offpath`
+and now implements the SAME show-residual policy, so preflop / flop / turn /
+river are consistent. Where the preflop module works on per-HAND-CLASS line
+projections, the postflop solver emits a per-(history, CONCRETE-COMBO) strategy
 (``RangeVsRangeNashResult.per_history_strategy``), so off-path detection is
 done PER COMBO, accounting for the board, and STREET BY STREET.
 
@@ -13,29 +14,41 @@ dataclass does NOT carry the range or board — verified empirically) and a
 ``board``, and returns plain dicts. The raw engine output is NEVER mutated;
 ``clean_off_path`` returns a fresh deep copy.
 
-Why street-awareness (the bug this corrects)
---------------------------------------------
-A combo has low/zero reach at a node either (a) because it took an action that
-ENDED its involvement, or (b) because it only rarely took a CONTINUING action.
-The right representation depends on whether a NEW COMMUNITY CARD has appeared
-since the reach collapsed:
+Why SHOW-RESIDUAL (the policy this implements)
+----------------------------------------------
+A solver's strategy at a node is a BEST-RESPONSE to the range that ARRIVES
+there, NOT a fixed property of the hand. Off the line the displayed node was
+solved for, the arriving range differs, but the residual strategy the engine
+computed is still informative — overwriting it with fold/all-in DISCARDS solver
+output and is wrong. Concretely: a hand that would have JAMMED but instead bet
+small and now faces a re-raise may correctly CALL (or fold) — forcing "all-in"
+there contradicts the actual best-response. And a hand that gave up the flop
+but reached the turn faces a NEW card == a NEW decision (a gutshot that bricked
+the flop but hits the turn must NOT be folded). Real solvers (Pio / GTO+) do
+exactly this.
 
-* **SAME-STREET off-path -> represent as FOLD.** No new card means the hand's
-  situation is unchanged, so a node it shouldn't be at is a give-up. This
-  covers fold-dominant / check-that-closed-the-street / call-that-closed /
-  all-in at a SAME-STREET ancestor; AND "rare because of a same-street action".
-* **CROSS-STREET -> NEVER force-fold; SHOW the engine's real strategy.** If the
-  hand's reach collapsed on an EARLIER street but it legitimately (if rarely)
-  continued to this street, the new board card(s) create a genuine new decision
-  (e.g. a gutshot that lacked flop odds but HITS the turn must NOT be folded).
-  Show the actual strategy; if its normalized reach at this node is tiny, MARK
-  it ``rarely_reached`` (low-frequency / low-confidence) but keep the real
-  action — do NOT overwrite to fold.
+So the only combos SUPPRESSED (their decision genuinely gone) are:
 
-The PRIOR module carried ``folded`` / ``all_in`` ACROSS streets as a forced
-fold — that was the bug. ALL fold-producing rules are now restricted to the
-SAME street. Across a street boundary the only signal is low normalized reach,
-and it produces a ``rarely_reached`` ANNOTATION, not a fold.
+* **Literal FOLD at a SAME-STREET ancestor** (fold >= :data:`_DOMINANT_THRESHOLD`)
+  -> the combo folded -> OUT OF HAND (:data:`REASON_FOLDED`).
+* **ALL-IN at an ancestor** (all-in >= threshold) -> committed, no further
+  voluntary action (:data:`REASON_ALL_IN`).
+* **board-blocked** (hole card on the board) -> the combo is impossible
+  (:data:`REASON_BLOCKED`).
+
+EVERYTHING ELSE SHOWS THE RESIDUAL — on-path (``None``); a SAME-STREET
+non-terminal deviation (checked / called to reach here, or low same-street
+reach) -> :data:`REASON_DEVIATION_LOW_CONF`; and ALL CROSS-STREET cases (a new
+community card is a genuine new decision) -> :data:`REASON_CROSS_STREET_LOW_CONF`.
+The two ``*_low_conf`` reasons KEEP the real strategy; they are a low-confidence
+HINT (the UI dims them and shows "rarely reached, low-confidence residual"),
+NOT a fold.
+
+The PRIOR module force-folded same-street fold / all_in / checked_closed /
+called_closed / low-reach, and annotated cross-street as ``rarely_reached``.
+The change here: a CHECK or CALL is a NON-TERMINAL deviation (the hand still has
+a decision), so it now SHOWS the residual (dimmed if low reach) instead of being
+overwritten to fold; only a literal fold / all-in / board-block suppresses.
 
 Data shapes (verified empirically against ``solve_range_vs_range_nash``)
 ------------------------------------------------------------------------
@@ -94,26 +107,26 @@ streets (so N is on street index ``S``):
 
 Off-path rules (per combo, at a target node)
 ---------------------------------------------
-SAME-STREET -> clean to FOLD (reasons below). CROSS-STREET -> annotate only.
+SUPPRESS (clean to fold/zero) ONLY for a literal fold / all-in / board-block.
+Everything else SHOWS the residual (dimmed when low-reach). Reason codes:
 
 * :data:`REASON_FOLDED` — fold >= :data:`_DOMINANT_THRESHOLD` at a
-  CURRENT-STREET ancestor. (Restricted to the current street — a hand that
-  folded an earlier street simply has no later key on this line; if it somehow
-  does, the new card means it is a genuine new decision, not a carried fold.)
-* :data:`REASON_ALL_IN` — all-in >= threshold at a CURRENT-STREET ancestor.
-* :data:`REASON_CHECKED_CLOSED` — a check that CLOSED the current street's
-  betting at an ancestor where the line then has the hero act AGAIN on the
-  SAME street.
-* :data:`REASON_CALLED_CLOSED` — a call that CLOSED the current street's
-  betting, likewise SAME-street only.
-* :data:`REASON_LOW_REACH_SAME_STREET` — normalized reach below threshold and
-  attributable to SAME-STREET play (``within_street_reach`` is the small
-  factor while ``reach_to_street`` is normal). Also the reason for
-  board-blocked combos (the blocking card is on N's CURRENT street).
-* :data:`REASON_RARELY_REACHED` — normalized reach below threshold but the
-  collapse is attributable to EARLIER streets (``reach_to_street`` is the small
-  factor, ``within_street_reach`` is normal). This is a CROSS-STREET
-  annotation: the strategy is REAL and is NOT folded.
+  CURRENT-STREET ancestor. The combo folded -> OUT OF HAND -> SUPPRESS.
+  (Restricted to the current street — a hand that folded an earlier street
+  simply has no later key on this line; if it somehow does, the new card means
+  it is a genuine new decision, not a carried fold.)
+* :data:`REASON_ALL_IN` — all-in >= threshold at an ancestor. Committed, no
+  further voluntary action -> SUPPRESS.
+* :data:`REASON_BLOCKED` — a hole card is on the board, so the combo is
+  impossible -> SUPPRESS (hide / zero).
+* :data:`REASON_DEVIATION_LOW_CONF` — a SAME-STREET NON-TERMINAL deviation: the
+  hero checked / called to reach this node, or its same-street reach is tiny.
+  The hand STILL HAS A DECISION here, so the residual is KEPT and merely flagged
+  low-confidence (the UI dims it). NOT a fold.
+* :data:`REASON_CROSS_STREET_LOW_CONF` — normalized reach below threshold but
+  the collapse is attributable to EARLIER streets (a new community card has
+  appeared). The new card is a genuine new decision, so the residual is KEPT and
+  flagged low-confidence. NOT a fold.
 
 FAIL-SAFE: any step that can't be computed (a prior node missing on the
 history, a token that can't be resolved) returns ``None`` reach, and callers
@@ -121,14 +134,20 @@ mark NOTHING off-path for that combo/node. ``None`` never marks.
 
 Public API
 ----------
-* :func:`mark_off_path` — ``{key -> bool}`` where ``True`` means "should be
-  CLEANED TO FOLD" (SAME-STREET off-path only). ``rarely_reached`` is NOT
-  ``True`` here (it is annotate-only, never folded).
+* :func:`mark_off_path` — ``{key -> bool}`` where ``True`` means SUPPRESS (the
+  combo is OUT OF HAND): only :data:`REASON_FOLDED` / :data:`REASON_ALL_IN` /
+  :data:`REASON_BLOCKED`. Deviations, cross-street and low-reach are ``False``
+  (their residual is SHOWN).
 * :func:`mark_off_path_with_reason` — ``{key -> None | reason}`` (full
-  taxonomy, including the cross-street ``rarely_reached`` annotation).
-* :func:`clean_off_path` — a NEW deep-copied ``per_history_strategy`` with the
-  SAME-STREET off-path rows overwritten to fold (index 0 = 1.0, rest 0.0);
-  ``rarely_reached`` and on-path rows are left INTACT.
+  taxonomy). ``None`` == on-path; the ``*_low_conf`` reasons mean "shown but
+  dimmed" (residual KEPT).
+* :func:`low_confidence_map` — a parallel ``{key -> bool}`` queryable flag:
+  ``True`` for the ``*_low_conf`` reasons (UI dims + "rarely reached,
+  low-confidence residual"), ``False`` otherwise.
+* :func:`clean_off_path` — a NEW deep-copied ``per_history_strategy`` that
+  overwrites ONLY the SUPPRESS rows (folded / all_in -> index 0 = 1.0, rest 0.0;
+  blocked -> zeroed). Deviations, cross-street and on-path rows are left INTACT
+  (their residual is the solver's real best-response).
 """
 
 from __future__ import annotations
@@ -150,29 +169,32 @@ _DOMINANT_THRESHOLD: float = 0.99
 
 # Off-path reason codes (``None`` == on-path).
 #
-# SAME-STREET reasons (each maps to a FOLD clean):
-REASON_FOLDED: str = "folded"
-REASON_ALL_IN: str = "all_in"
-REASON_CHECKED_CLOSED: str = "checked_closed"
-REASON_CALLED_CLOSED: str = "called_closed"
-REASON_LOW_REACH_SAME_STREET: str = "low_reach_same_street"
+# SUPPRESS reasons — the combo is genuinely OUT OF HAND; clean_off_path
+# overwrites the row (fold / all-in -> index-0=1.0; blocked -> zeroed):
+REASON_FOLDED: str = "folded"  # literal fold (>=threshold) at a same-street node
+REASON_ALL_IN: str = "all_in"  # committed all-in at an ancestor
+REASON_BLOCKED: str = "blocked"  # a hole card is on the board -> impossible
 
-# CROSS-STREET reason (annotate-only; the strategy is REAL and NOT folded):
-REASON_RARELY_REACHED: str = "rarely_reached"
+# SHOW-RESIDUAL reasons — the hand STILL HAS A DECISION; clean_off_path KEEPS
+# the engine's real best-response row, the UI just dims it (low confidence):
+REASON_DEVIATION_LOW_CONF: str = "deviation_low_conf"  # same-street non-terminal
+REASON_CROSS_STREET_LOW_CONF: str = "cross_street_low_conf"  # new community card
 
-# Backwards-compatible alias for the old generic low-reach code. It now denotes
-# the SAME-STREET low-reach case (board-blocked / same-street collapse) so an
-# external caller importing ``REASON_LOW_REACH`` keeps fold-producing semantics.
-REASON_LOW_REACH: str = REASON_LOW_REACH_SAME_STREET
-
-# The reasons that mean "clean this row to a fold" (SAME-STREET only).
-_FOLD_REASONS: frozenset[str] = frozenset(
+# The reasons that mean "the combo is OUT OF HAND" -> SUPPRESS (clean to
+# fold/zero). Everything else (None / *_low_conf) SHOWS the residual.
+_SUPPRESS_REASONS: frozenset[str] = frozenset(
     {
         REASON_FOLDED,
         REASON_ALL_IN,
-        REASON_CHECKED_CLOSED,
-        REASON_CALLED_CLOSED,
-        REASON_LOW_REACH_SAME_STREET,
+        REASON_BLOCKED,
+    }
+)
+
+# The reasons that mean "shown but DIMMED" (residual KEPT, low confidence).
+_LOW_CONF_REASONS: frozenset[str] = frozenset(
+    {
+        REASON_DEVIATION_LOW_CONF,
+        REASON_CROSS_STREET_LOW_CONF,
     }
 )
 
@@ -407,7 +429,7 @@ def reach_and_reason(
     target_street: str | None = None,
     board_index: dict[tuple[str, str, str], list[str]] | None = None,
 ) -> tuple[float, float, str | None] | None:
-    """Walk the hero's line once; return ``(within, to_street, same_block)``.
+    """Walk the hero's line once; return ``(within, to_street, suppress)``.
 
     Single pass over the HERO's OWN ancestor decision nodes on
     ``target_history``. Returns:
@@ -415,9 +437,11 @@ def reach_and_reason(
     * ``within_street_reach`` — product of hero continuing probabilities over
       gating nodes IN the target (current) street segment.
     * ``reach_to_street`` — product over gating nodes on EARLIER streets.
-    * ``same_street_block`` — the SAME-STREET dominant block reason, or
-      ``None``. Only CURRENT-street fold / all-in / check-closed / call-closed
-      are reported (these clean to a fold). NO reason carries across streets.
+    * ``suppress_reason`` — a SUPPRESS reason (the combo is OUT OF HAND), or
+      ``None``. Only a literal FOLD (>=threshold) on the CURRENT street or an
+      ALL-IN at any ancestor are reported here. A CHECK or CALL is a
+      NON-TERMINAL deviation and is NEVER reported as a suppress reason — the
+      hand still has a decision, so its residual is shown by the caller.
 
     full reach = ``within_street_reach x reach_to_street`` (x hero weight at the
     caller). Returns ``None`` (FAIL-SAFE) when the walk can't be completed (a
@@ -444,7 +468,7 @@ def reach_and_reason(
 
     within = 1.0
     to_street = 1.0
-    same_street_block: str | None = None
+    suppress_reason: str | None = None
 
     for s_idx, street_body in enumerate(target_streets):
         toks = _tokens(street_body)
@@ -476,46 +500,27 @@ def reach_and_reason(
                 return None  # FAIL-SAFE: gating node missing / terminal
             facing_bet = _node_is_facing_bet(toks[:t_idx])
 
-            # Does the hero act AGAIN later in THIS SAME street on this line?
-            later_hero_same_street = any(
-                _actor_is_oop_at(j) == hero_is_oop
-                for j in range(t_idx + 1, len(toks))
-            )
-
-            # --- SAME-STREET dominance checks (current street only) ---------
-            # Per-node priority: folded > all_in > checked_closed >
-            # called_closed. NO block carries across streets — earlier-street
-            # passive closes / folds / all-ins are NOT recorded; if the hand
-            # nonetheless reached this later street, the new card makes it a
-            # genuine decision (cross-street), not a carried fold.
-            if is_current_street and same_street_block is None:
-                pi = _passive_index()
-                passive_p = row[pi] if pi < len(row) else 0.0
+            # --- SUPPRESS checks (the combo is OUT OF HAND) -----------------
+            # Only a LITERAL FOLD (current street) or an ALL-IN (any ancestor)
+            # suppresses. A CHECK or a CALL is a NON-TERMINAL deviation — the
+            # hand still has a decision, so it is NOT recorded here and its
+            # residual is shown by the caller. Per-node priority: folded >
+            # all_in. The fold rule is restricted to the current street (a fold
+            # on an earlier street leaves no later key on this line; if the hand
+            # somehow reached here, the new card is a genuine new decision).
+            if suppress_reason is None:
                 agg = sum(
                     row[i] for i in _aggressive_indices(len(row), facing_bet)
                 )
-                if facing_bet:
-                    fold_p = passive_p  # index 0 == fold when facing a bet
-                    ci = _call_index()
-                    call_p = row[ci] if ci < len(row) else 0.0
+                # ALL-IN at any ancestor (the ``A`` token is the hero shoving):
+                if tok == "A" and agg >= _DOMINANT_THRESHOLD:
+                    suppress_reason = REASON_ALL_IN
+                # LITERAL FOLD on the CURRENT street (index 0 facing a bet):
+                elif is_current_street and facing_bet:
+                    pi = _passive_index()
+                    fold_p = row[pi] if pi < len(row) else 0.0
                     if fold_p >= _DOMINANT_THRESHOLD:
-                        same_street_block = REASON_FOLDED
-                    elif tok == "A" and agg >= _DOMINANT_THRESHOLD:
-                        same_street_block = REASON_ALL_IN
-                    elif (
-                        later_hero_same_street
-                        and call_p >= _DOMINANT_THRESHOLD
-                    ):
-                        same_street_block = REASON_CALLED_CLOSED
-                else:
-                    check_p = passive_p
-                    if tok == "A" and agg >= _DOMINANT_THRESHOLD:
-                        same_street_block = REASON_ALL_IN
-                    elif (
-                        later_hero_same_street
-                        and check_p >= _DOMINANT_THRESHOLD
-                    ):
-                        same_street_block = REASON_CHECKED_CLOSED
+                        suppress_reason = REASON_FOLDED
 
             # --- Reach product (size-agnostic at hero's own bet/raise) ------
             if _is_bet_token(tok) or tok == "A":
@@ -537,7 +542,7 @@ def reach_and_reason(
             else:
                 to_street *= step
 
-    return within, to_street, same_street_block
+    return within, to_street, suppress_reason
 
 
 # --------------------------------------------------------------------------- #
@@ -598,11 +603,12 @@ def mark_off_path_with_reason(
     """Return ``{combo -> reason}`` for one ``(board, history)`` node.
 
     ``reason`` is ``None`` (on-path) or an off-path code (see module docs). The
-    SAME-STREET reasons (folded / all_in / checked_closed / called_closed /
-    low_reach_same_street) mean "clean to fold"; the CROSS-STREET
-    :data:`REASON_RARELY_REACHED` is an annotation only (the strategy is real).
+    SUPPRESS reasons (folded / all_in / blocked) mean "clean to fold/zero — the
+    combo is OUT OF HAND"; the SHOW-RESIDUAL reasons
+    (:data:`REASON_DEVIATION_LOW_CONF`, :data:`REASON_CROSS_STREET_LOW_CONF`)
+    KEEP the engine's real strategy and merely flag it low-confidence (dimmed).
 
-    Both the reach signal and the dominance reason come from a SINGLE walk per
+    Both the reach signal and the suppress reason come from a SINGLE walk per
     combo via :func:`reach_and_reason`. FAIL-SAFE: if the walk is ``None`` for
     ANY combo, NOTHING is marked — every combo returns ``None``.
 
@@ -629,14 +635,14 @@ def mark_off_path_with_reason(
 
     reaches: dict[str, float] = {}
     withins: dict[str, float] = {}
-    block: dict[str, str | None] = {}
+    suppress: dict[str, str | None] = {}
     for combo in combos:
-        # Board-blocked combos have reach 0. The blocking card is on N's
-        # CURRENT street, so this is a SAME-STREET impossibility -> fold.
+        # Board-blocked combos are IMPOSSIBLE (a hole card is on the board) ->
+        # SUPPRESS (the combo cannot exist), reason "blocked".
         if _board_blocked(combo, board_set):
             reaches[combo] = 0.0
             withins[combo] = 0.0
-            block[combo] = REASON_LOW_REACH_SAME_STREET
+            suppress[combo] = REASON_BLOCKED
             continue
         rr = reach_and_reason(
             per_history_strategy,
@@ -653,36 +659,46 @@ def mark_off_path_with_reason(
         within, to_street, reason = rr
         withins[combo] = within
         reaches[combo] = within * to_street * float(hero_range.get(combo, 0.0))
-        block[combo] = reason
+        suppress[combo] = reason
 
-    # Normalize reach over combos NOT already SAME-STREET-blocked (a blocked
-    # combo's partial product must not inflate the denominator).
-    total = sum(reaches[c] for c in combos if block[c] is None)
+    # Normalize reach over combos NOT already SUPPRESSED (a suppressed combo's
+    # partial product must not inflate the denominator).
+    total = sum(reaches[c] for c in combos if suppress[c] is None)
 
     def _reason_for(combo: str) -> str | None:
-        # A SAME-STREET dominant block (or board-block) folds outright.
-        if block[combo] is not None:
-            return block[combo]
+        # A SUPPRESS reason (literal fold / all-in / board-block) wins outright.
+        if suppress[combo] is not None:
+            return suppress[combo]
+        # Otherwise the hand STILL HAS A DECISION. Decide on-path vs a
+        # SHOW-RESIDUAL low-confidence flag from normalized reach. The residual
+        # is KEPT either way — only the confidence flag changes.
         if total <= 0.0:
-            # Degenerate: can't discriminate by reach. A genuinely zero-reach
-            # combo is unreachable on the CURRENT street -> same-street fold.
+            # Degenerate: can't discriminate by reach. A zero-reach combo that
+            # was not suppressed still has a real residual here; flag it
+            # low-confidence by street (cross-street if a new card appeared).
+            if reaches[combo] > 0.0:
+                return None
             return (
-                REASON_LOW_REACH_SAME_STREET if reaches[combo] <= 0.0 else None
+                REASON_CROSS_STREET_LOW_CONF
+                if target_street_idx > 0
+                else REASON_DEVIATION_LOW_CONF
             )
         if (reaches[combo] / total) >= _OFF_PATH_REACH_FRACTION:
             return None  # on-path
-        # Low normalized reach: ATTRIBUTE it to same-street vs cross-street.
-        # If the WITHIN-street product is itself the small factor, the collapse
-        # happened on the current street with no new card -> fold. If instead
-        # within-street play is normal (~1) but the hand barely GOT to this
-        # street (reach_to_street is the small factor), the collapse is across
-        # a street boundary -> a real-but-rare decision (annotate, do NOT fold).
+        # Low normalized reach: ATTRIBUTE the collapse to same-street vs
+        # cross-street. If the WITHIN-street product is itself the small factor,
+        # the collapse happened on the current street (a NON-TERMINAL deviation
+        # — checked/called/bet-different to reach here) -> deviation_low_conf.
+        # If instead within-street play is normal (~1) but the hand barely GOT
+        # to this street (reach_to_street is the small factor), the collapse is
+        # across a street boundary -> cross_street_low_conf. EITHER WAY the
+        # residual is SHOWN (dimmed), NEVER folded.
         if target_street_idx <= 0:
             # No earlier street in this subgame -> any collapse is same-street.
-            return REASON_LOW_REACH_SAME_STREET
+            return REASON_DEVIATION_LOW_CONF
         if withins[combo] < _OFF_PATH_REACH_FRACTION:
-            return REASON_LOW_REACH_SAME_STREET
-        return REASON_RARELY_REACHED
+            return REASON_DEVIATION_LOW_CONF
+        return REASON_CROSS_STREET_LOW_CONF
 
     return {c: _reason_for(c) for c in combos}
 
@@ -697,12 +713,14 @@ def mark_off_path(
     combos: Sequence[str] | None = None,
     board_index: dict[tuple[str, str, str], list[str]] | None = None,
 ) -> dict[str, bool]:
-    """Return ``{combo -> should_clean_to_fold}`` for one node.
+    """Return ``{combo -> should_suppress}`` for one node.
 
-    Derived from :func:`mark_off_path_with_reason`. ``True`` means the row
-    should be CLEANED TO FOLD — i.e. a SAME-STREET off-path reason fired. The
-    CROSS-STREET :data:`REASON_RARELY_REACHED` annotation is ``False`` here (it
-    is never folded). On-path (``None``) is ``False``.
+    Derived from :func:`mark_off_path_with_reason`. ``True`` means SUPPRESS —
+    the combo is OUT OF HAND, so the row is cleaned to fold/zero. Only a literal
+    fold / all-in / board-block fires ``True``. A NON-TERMINAL deviation
+    (:data:`REASON_DEVIATION_LOW_CONF`) and a CROSS-STREET decision
+    (:data:`REASON_CROSS_STREET_LOW_CONF`) are ``False`` — their residual is
+    SHOWN. On-path (``None``) is ``False``.
 
     FAIL-SAFE: when the walk isn't computable for any combo, nothing is marked.
     """
@@ -715,14 +733,48 @@ def mark_off_path(
         combos=combos,
         board_index=board_index,
     )
-    return {c: (reason in _FOLD_REASONS) for c, reason in reasons.items()}
+    return {c: (reason in _SUPPRESS_REASONS) for c, reason in reasons.items()}
+
+
+def low_confidence_map(
+    per_history_strategy: Mapping[str, Sequence[float]] | None,
+    hero_range: Mapping[str, float] | None,
+    *,
+    board: str | Sequence[str],
+    history: str,
+    hero_is_oop: bool = True,
+    combos: Sequence[str] | None = None,
+    board_index: dict[tuple[str, str, str], list[str]] | None = None,
+) -> dict[str, bool]:
+    """Return ``{combo -> is_low_confidence}`` for one node.
+
+    A queryable parallel flag for the UI: ``True`` when the residual is SHOWN
+    but DIMMED — i.e. a ``*_low_conf`` reason fired (a same-street non-terminal
+    deviation or a cross-street low-reach decision). The strategy is KEPT; the
+    flag drives the UI dim + "rarely reached, low-confidence residual" hint.
+    On-path (``None``) and SUPPRESS rows are ``False``.
+
+    FAIL-SAFE: when the walk isn't computable for any combo, nothing is flagged.
+    """
+    reasons = mark_off_path_with_reason(
+        per_history_strategy,
+        hero_range,
+        board=board,
+        history=history,
+        hero_is_oop=hero_is_oop,
+        combos=combos,
+        board_index=board_index,
+    )
+    return {c: (reason in _LOW_CONF_REASONS) for c, reason in reasons.items()}
 
 
 def _fold_overwrite(row: Sequence[float]) -> list[float]:
     """Return a fresh probability row folded 100% (index 0 = 1.0, rest 0.0).
 
     Index 0 is the passive/give-up action (fold when facing a bet, check
-    otherwise) — the postflop analogue of the preflop fold-overwrite.
+    otherwise) — the postflop analogue of the preflop fold-overwrite. Used for a
+    literal FOLD and for an ALL-IN (both: no further voluntary action, the row
+    collapses to the give-up index).
     """
     n = len(row)
     if n == 0:
@@ -732,6 +784,24 @@ def _fold_overwrite(row: Sequence[float]) -> list[float]:
     return cleaned
 
 
+def _zero_overwrite(row: Sequence[float]) -> list[float]:
+    """Return a fresh all-zero probability row (the combo is impossible).
+
+    Used for a board-BLOCKED combo: a hole card is on the board, so the combo
+    cannot exist and carries no probability mass at all.
+    """
+    return [0.0] * len(row)
+
+
+# Per-suppress-reason row overwrite. Deviations / cross-street / on-path rows
+# are NOT in this map — their residual is copied through unchanged.
+_SUPPRESS_OVERWRITE = {
+    REASON_FOLDED: _fold_overwrite,
+    REASON_ALL_IN: _fold_overwrite,
+    REASON_BLOCKED: _zero_overwrite,
+}
+
+
 def clean_off_path(
     per_history_strategy: Mapping[str, Sequence[float]] | None,
     hero_range: Mapping[str, float] | None,
@@ -739,16 +809,23 @@ def clean_off_path(
     board: str | Sequence[str],
     hero_is_oop: bool = True,
 ) -> dict[str, list[float]]:
-    """Return a NEW deep-copied ``per_history_strategy`` with SAME-STREET
-    off-path rows folded.
+    """Return a NEW deep-copied ``per_history_strategy`` with only the
+    OUT-OF-HAND rows overwritten.
 
     Every node ``(board, history)`` is evaluated independently against its own
-    street-aware reach/dominance walk. ONLY the SAME-STREET off-path rows
-    (folded / all_in / checked_closed / called_closed / low_reach_same_street /
-    board-blocked) are overwritten so index 0 (the passive/give-up action) is
-    1.0 and the rest 0.0. CROSS-STREET ``rarely_reached`` rows and on-path rows
-    are copied through UNCHANGED (the new board card makes them a genuine, if
-    low-frequency, decision — folding them would be the very bug this corrects).
+    street-aware reach/suppress walk. ONLY the SUPPRESS rows are overwritten:
+
+    * :data:`REASON_FOLDED` / :data:`REASON_ALL_IN` -> index 0 (the give-up /
+      passive action) = 1.0, rest 0.0 (no further voluntary action).
+    * :data:`REASON_BLOCKED` -> all zeros (the combo is impossible).
+
+    The SHOW-RESIDUAL rows — a SAME-STREET non-terminal deviation
+    (:data:`REASON_DEVIATION_LOW_CONF`), a CROSS-STREET decision
+    (:data:`REASON_CROSS_STREET_LOW_CONF`), and on-path rows — are copied
+    through UNCHANGED. Their residual is the solver's real best-response to the
+    range that arrives off the displayed line; overwriting it would discard
+    solver output and is the very thing this policy corrects (a check / call is
+    a non-terminal deviation, a new community card is a new decision).
 
     NEVER mutates the input — the input mapping and its nested lists are left
     byte-for-byte intact; the result is a deep copy. Keeps the ``None``
@@ -776,7 +853,7 @@ def clean_off_path(
         node_streets.setdefault((b, h), street)  # type: ignore[arg-type]
 
     for (b, history), combos in nodes.items():
-        off = mark_off_path(
+        reasons = mark_off_path_with_reason(
             per_history_strategy,  # read marks from the RAW input (unmutated)
             hero_range,
             board=b,
@@ -788,10 +865,11 @@ def clean_off_path(
         node_street = node_streets.get((b, history))
         if node_street is None:
             continue
-        for combo, is_off in off.items():
-            if not is_off:
-                continue
+        for combo, reason in reasons.items():
+            overwrite = _SUPPRESS_OVERWRITE.get(reason)  # type: ignore[arg-type]
+            if overwrite is None:
+                continue  # None / *_low_conf -> SHOW residual, leave intact
             node_key = _make_key(combo, b, node_street, history)
             if node_key in out:
-                out[node_key] = _fold_overwrite(out[node_key])
+                out[node_key] = overwrite(out[node_key])
     return out
