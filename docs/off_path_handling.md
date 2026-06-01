@@ -28,12 +28,18 @@ recommendation. Dumping it verbatim produces confusing output:
   closed the action) long before the 4-bet. The chart would otherwise show
   "`82s` raises 100% facing a 4-bet," which is meaningless: `82s` is never in
   range there.
-- **Postflop.** A combo that **folded the flop** still has a strategy row
-  stored at river nodes (the engine materializes the full tree). Reading it
-  back shows "this hand bets the river" for a hand that is gone — pure noise.
+- **Postflop.** A combo that **gives up on the flop** (checks-to-close, folds a
+  bet, or only rarely bets) still has a strategy row stored at *same-street*
+  phantom nodes the engine materializes (the full tree is built). Reading it
+  back shows "this hand raises after checking 100%" for a hand that is gone on
+  this street — pure noise.
 
-Off-path handling detects these nodes and, on the read layer, overwrites them
-to a pure fold so consumers see a clean, on-path-only strategy.
+Off-path handling detects these nodes and, on the read layer, overwrites the
+**same-street** ones to a pure fold so consumers see a clean, on-path-only
+strategy. Crucially, it does **not** fold a hand that legitimately continued to
+a **new street** (a new community card = a real new decision); those are shown
+verbatim (annotated `rarely_reached` if low-frequency). See *Postflop
+specifics* below.
 
 ---
 
@@ -71,21 +77,51 @@ fixes this: a hand that raised by *any* size took the aggressive action and is
 in this branch. Call/limp (`c`) and all-in (`A`) stay exact — they are single,
 unambiguous actions.
 
-### Postflop specifics — per-combo, board-aware, street-by-street
+### Postflop specifics — per-combo, board-aware, STREET-AWARE
 
 The postflop solver emits a per-`(history, concrete-combo)` strategy, so
-detection is **per combo**:
+detection is **per combo**. The infoset key is the engine's lossless
+`HUNLState.infoset_key`: **four single-`|` fields**
+`"<hole>|<board>|<street>|<history>"` (e.g. `"KcAh|2d5s7cKhAs|r|"`), where
+`<street>` is a single token (`f` flop / `t` turn / `r` river — the
+authoritative current street) and `<history>` is
+`"/".join("".join(tokens) for tokens in all_streets)`, so `history.count("/")`
+equals the number of completed earlier streets (the node's street index within
+the subgame). Boards are **sorted** by card-int, so a later street's board is
+*not* a string-prefix of an earlier one (an extra run-out card interleaves).
 
 - **Reach** = `hero_range_weight[combo] × Π P_continue` over the hero's own
   ancestor decisions. Same size-agnostic principle as preflop (a hero bet/raise
-  ancestor credits total aggression mass over all sizes).
+  ancestor credits total aggression mass over all sizes). The product is split
+  into **`within_street_reach`** (gating decisions in the node's *current*
+  street) and **`reach_to_street`** (gating decisions on *earlier* streets;
+  their shorter, sorted boards are resolved by cardset-subset lookup).
 - **Board-aware.** A combo whose hole card is on the board has reach 0 and is
-  off-path (a blocked combo can't be in range).
-- **Street-by-street.** `folded` and `all_in` carry **across** streets (a hand
-  that folded the flop is gone for good). The passive closes
-  (`checked_closed` / `called_closed`) are scoped **strictly within a street** —
-  a check that closed the flop legitimately continues to the turn; it only
-  off-paths a *later same-street* hero decision.
+  off-path (a blocked combo can't be in range). The blocking card is on the
+  node's current street, so this is a same-street impossibility → fold.
+- **STREET-AWARE — the central rule.** Whether a low-reach node is a *fold* or a
+  *genuine new decision* depends on whether a **new community card** has appeared
+  since the reach collapsed:
+  - **Same-street off-path → FOLD.** No new card means the hand's situation is
+    unchanged, so a node it shouldn't be at is a give-up. This covers
+    fold-dominant / `all_in` / `checked_closed` / `called_closed` at a
+    **same-street** ancestor, and a within-street reach collapse
+    (`low_reach_same_street`).
+  - **Cross-street → SHOW the real strategy (never force-fold).** If the hand's
+    reach collapsed on an *earlier* street but it legitimately (if rarely)
+    continued to this street, the new card creates a real decision — e.g. a
+    gutshot that lacked flop odds but **hits the turn** must **not** be folded.
+    The engine's actual strategy is shown; if its normalized reach is tiny it is
+    annotated **`rarely_reached`** (low-frequency / low-confidence) but the real
+    action is kept.
+
+  > **This corrects a prior bug.** Earlier, `folded` and `all_in` *carried across
+  > streets* as a forced fold — wrongly folding a hand that legitimately reached a
+  > new street. All fold-producing rules are now restricted to the **same** street;
+  > across a street boundary the only signal is low normalized reach, attributed to
+  > the earlier-street factor (`reach_to_street`) and surfaced as the
+  > `rarely_reached` **annotation**, not a fold. Preflop is unaffected (a single
+  > betting street — there is no cross-street boundary).
 
 ---
 
@@ -97,18 +133,32 @@ apply at the same ancestor, per-node priority is
 `folded > all_in > checked_closed > called_closed`, and any dominant block
 always outranks the generic low-reach rule.
 
-| Reason | Meaning | Carries across streets? |
-|---|---|---|
-| `folded` | Fold ≥ 99% at an ancestor — every deeper action is off-path. | Yes |
-| `all_in` | All-in ≥ 99% at an ancestor — no voluntary action after committing the stack, so it carries onto every deeper line. | Yes |
-| `checked_closed` (postflop only) | A check that closed the street's betting at an ancestor, where the line then has the hero act again **on the same street** ("supposed to check 100% here, but the line has us acting again — treat as a fold"). | No (within-street) |
-| `called_closed` | A flat-call that closed the action at an ancestor where the line then continues with further aggression — it can't face the later re-raise (the preflop A3o/K3s case: BB flat-calls the open 100%, off-path on the 4-bet line). | Preflop: at the call ancestor; postflop: within-street |
-| `low_reach` | Generic: normalized reach below 0.5% with no single dominating ancestor (also the reason for board-blocked postflop combos). | — |
+**Two classes of postflop reason.** Every reason except `rarely_reached` is a
+**same-street** off-path code → the row is **cleaned to a fold**.
+`rarely_reached` is the lone **cross-street annotation** → the real strategy is
+**kept** (never folded). `mark_off_path` returns `True` (= "clean to fold")
+only for the same-street fold codes; `rarely_reached` returns `False`.
+
+| Reason | Class | Meaning | Cleaned to fold? |
+|---|---|---|---|
+| `folded` | same-street | Fold ≥ 99% at a **current-street** ancestor. | Yes |
+| `all_in` | same-street | All-in ≥ 99% at a **current-street** ancestor — no voluntary action after committing the stack (this street). | Yes |
+| `checked_closed` (postflop only) | same-street | A check that closed the current street's betting at an ancestor where the line then has the hero act again **on the same street** ("supposed to check 100% here, but the line has us acting again — treat as a fold"). | Yes |
+| `called_closed` | same-street | A flat-call that closed the action at an ancestor where the line then continues with further same-street aggression (preflop: the A3o/K3s flat-call-then-4-bet case). | Yes |
+| `low_reach_same_street` | same-street | Normalized reach below 0.5% attributable to **within-street** play (`within_street_reach` is the small factor); also the reason for board-blocked postflop combos. | Yes |
+| `rarely_reached` (postflop only) | **cross-street** | Normalized reach below 0.5% but the collapse is attributable to **earlier streets** (`reach_to_street` is the small factor, within-street play is normal) — the hand barely got to this street, but a new card makes this a genuine decision. **Annotation only.** | **No** |
+
+> **Compatibility.** `low_reach` remains importable as an alias of
+> `low_reach_same_street` (it keeps fold-producing semantics). The `folded` /
+> `all_in` codes no longer carry across streets — a hand that folded/committed
+> an earlier street simply has no later key on that line; if it nonetheless has
+> a row on a *new* street, the new card makes it a real `rarely_reached`
+> decision, not a carried fold.
 
 > **Why `all_in` matters.** Before the all-in rule, only fold was checked, so an
-> all-in-dominant hand was wrongly left in-range on a size-raise continuation.
-> All-in mass is read from the exact all-in label and is **never** summed into
-> the bet/raise aggregation.
+> all-in-dominant hand was wrongly left in-range on a *same-street* size-raise
+> continuation. All-in mass is read from the exact all-in label and is **never**
+> summed into the bet/raise aggregation.
 
 ---
 
@@ -137,9 +187,11 @@ reads a strategy back out:
   `RangeVsRangeNashResult`, so it inherits the default-on
   `per_history_strategy_view` accessor.
 
-**Cleaned** means each off-path row is overwritten to a pure fold: the preflop
-fold label is forced to 1.0 (everything else 0.0); the postflop row's index 0
-(the passive/give-up action) is forced to 1.0 (rest 0.0).
+**Cleaned** means each **same-street** off-path row is overwritten to a pure
+fold: the preflop fold label is forced to 1.0 (everything else 0.0); the
+postflop row's index 0 (the passive/give-up action) is forced to 1.0 (rest
+0.0). A postflop **cross-street** `rarely_reached` row is **left intact** — the
+engine's real (if low-frequency) strategy is shown, not folded.
 
 ### Postflop GUI coverage — current state
 
@@ -231,9 +283,11 @@ result = solve_range_vs_range_nash(cfg, hero_range, villain_range,
 # Cleaned by default. Hero is OOP when the solve reports the defender seat;
 # pass hero_is_oop explicitly to match your seat convention.
 view = result.per_history_strategy_view(hero_is_oop=(result.position == "defender"))
-# view[infoset_key] -> positional probability list, off-path rows folded
-# (index 0 == 1.0). Board-blocked combos and folded/all-in/closed lines
-# are removed.
+# view[infoset_key] -> positional probability list. SAME-STREET off-path rows
+# are folded (index 0 == 1.0): board-blocked combos and folded/all-in/closed
+# lines on the CURRENT street. CROSS-STREET rows (the hand legitimately reached
+# a new community card) are KEPT as the engine's real strategy — annotated
+# `rarely_reached` when their normalized reach is tiny, NOT folded.
 
 # Raw rows (a per-row copy of the unmutated attribute):
 raw = result.per_history_strategy_view(clean=False)
@@ -245,8 +299,9 @@ result.per_history_strategy  # source of truth for exploitability / diff-tests
 ### CLI — clean (default) vs raw
 
 ```bash
-# Default: chained JSON output is off-path-cleaned (folded / all-in /
-# closed lines and board-blocked combos are overwritten to fold).
+# Default: chained JSON output is off-path-cleaned (SAME-STREET folded /
+# all-in / closed lines and board-blocked combos are overwritten to fold;
+# cross-street rarely_reached strategies are kept intact).
 poker-solver chained --hero-range "AA,KK,AKs" --villain-range "QQ,JJ,AKs" \
     --board "Ad 8h 9d" --lazy-postflop > chained_clean.json
 
