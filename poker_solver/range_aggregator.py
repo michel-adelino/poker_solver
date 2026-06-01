@@ -985,7 +985,7 @@ class RangeVsRangeNashResult:
         # Recover the board from the keys (all keys share one board here).
         board = ""
         for key in self.per_history_strategy:
-            _, b, _ = _split_key(key)
+            _, b, _, _ = _split_key(key)
             if b is not None:
                 board = b
                 break
@@ -993,7 +993,7 @@ class RangeVsRangeNashResult:
         if hero_range is None:
             holes: set[str] = set()
             for key in self.per_history_strategy:
-                hole, _, _ = _split_key(key)
+                hole, _, _, _ = _split_key(key)
                 if hole is not None:
                     holes.add(hole)
             hero_range = dict.fromkeys(holes, 1.0)
