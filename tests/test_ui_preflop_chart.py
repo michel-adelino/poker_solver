@@ -1258,8 +1258,10 @@ def _synthetic_by_line() -> dict[str, dict[str, dict[str, float]]]:
     Deterministic (no live solve) so the precise per-class assertions don't
     drift with CFR convergence. Models a 200BB-style tree where the BB acts on
     this line and their only gating decision is the 3-bet node ``||p|b200``:
-      * AA / KK / QJo 3-bet (``open_2``) some of the time  -> nonzero reach;
-      * every other class flat-calls (``call`` 100%)         -> reach 0.
+      * AA / KK / QJo 3-bet (``open_2``) some of the time -> on-path;
+      * 82s FOLDS the open ≥99%                            -> TERMINAL (suppress);
+      * every other class flat-calls (``call`` 100%)       -> NON-TERMINAL
+        deviation, rarely reaches the 4-bet node -> SHOWN dimmed (low-conf).
 
     The sibling raise tokens ``r400 < r500 < …`` must exist as keys so the
     token->label rank-mapping resolves ``r400`` to the smallest raise label
@@ -1279,9 +1281,20 @@ def _synthetic_by_line() -> dict[str, dict[str, dict[str, float]]]:
                 "open_5": 0.0,
                 "all_in": 0.0,
             }
+        if cls == "82s":
+            # Fold-dominant at the open -> TERMINAL (out of the hand -> suppress).
+            return {
+                "fold": 1.0,
+                "call": 0.0,
+                "open_2": 0.0,
+                "open_3": 0.0,
+                "open_4": 0.0,
+                "open_5": 0.0,
+                "all_in": 0.0,
+            }
         return {
             "fold": 0.0,
-            "call": 1.0,  # flat-calls the open -> never reaches the 4-bet node
+            "call": 1.0,  # flat-calls the open -> non-terminal low-conf deviation
             "open_2": 0.0,
             "open_3": 0.0,
             "open_4": 0.0,
@@ -1346,7 +1359,7 @@ def _fake_grid_state(
 
 def test_reach_known_case_offpath_vs_inrange() -> None:
     """At the 4-bet node ``||p|b200r400r1000`` (BB facing a 4-bet), hands that
-    flat-called the open carry reach ~0 (off-path) while the genuine 3-bet
+    flat-called the open carry reach ~0 (low-confidence) while the genuine 3-bet
     hands carry real reach mass."""
     from ui.views import preflop_chart as pc
 
@@ -1359,7 +1372,7 @@ def test_reach_known_case_offpath_vs_inrange() -> None:
     total = sum(reaches.values())
     assert total > 0.0
 
-    # Off-path: 82s / 72o flat-called -> reach exactly 0.
+    # Low reach: 72o flat-called -> reach exactly 0 (and 82s folded -> 0 too).
     for h in ("82s", "72o"):
         assert reaches[h] == 0.0
         assert (reaches[h] / total) < pc._OFF_PATH_REACH_FRACTION
@@ -1371,15 +1384,22 @@ def test_reach_known_case_offpath_vs_inrange() -> None:
 
 
 def test_compute_off_path_marks_deep_line() -> None:
-    """``compute_off_path`` flags 82s/72o off-path and the real 3-bet hands
-    in-range for the 4-bet line."""
+    """SHOW-RESIDUAL: ``compute_off_path`` SUPPRESSES only the genuine folder
+    (82s); the flat-caller (72o) is a non-terminal deviation (NOT suppressed,
+    dimmed) and the real 3-bet hands are on-path."""
     from ui.views import preflop_chart as pc
 
     state = _fake_grid_state(_synthetic_by_line(), "||p|b200r400r1000")
     classes = _all_169_classes()
     off = pc.compute_off_path(state, classes, "||p|b200r400r1000")
-    assert off["82s"] is True and off["72o"] is True
-    assert off["AA"] is False and off["KK"] is False and off["QJo"] is False
+    low = pc.compute_off_path_low_confidence(state, classes, "||p|b200r400r1000")
+    # 82s folded the open -> terminal -> suppressed.
+    assert off["82s"] is True and low["82s"] is False
+    # 72o flat-called -> non-terminal deviation -> shown dimmed (not suppressed).
+    assert off["72o"] is False and low["72o"] is True
+    # Genuine 3-bet hands -> on-path.
+    for cls in ("AA", "KK", "QJo"):
+        assert off[cls] is False and low[cls] is False
 
 
 def test_compute_off_path_root_uniform_nothing_greyed() -> None:
@@ -1430,33 +1450,53 @@ def test_compute_off_path_failsafe_no_by_line() -> None:
     assert off == {"AA": False, "72o": False}
 
 
-def test_cell_tag_and_tooltip_off_path() -> None:
-    """An off-path cell shows the em-dash tag (not F/C/R/J) and a 'not in
-    range on this line' tooltip, regardless of the stored (meaningless)
-    strategy. The tooltip must not assert a fold (off-path hands may have
-    limped/called or never entered the branch, e.g. a pure-size-mixer)."""
+def test_cell_tag_and_tooltip_suppressed() -> None:
+    """A SUPPRESSED (out-of-hand) cell shows the em-dash tag (not F/C/R/J) and a
+    'not in hand on this line' tooltip. The folded fallback says it folded."""
     from ui.views import preflop_chart as pc
 
-    # Stored strategy says 'call 99%' — but the cell is off-path.
+    # Stored strategy says 'call 99%' — but the cell is suppressed (folded).
     summary = pc.aggregate_actions({"call": 0.99, "fold": 0.01})
     summary.label = "82s"
     assert pc._cell_tag(summary, off_path=True) == "—"
-    # In-range path still renders the real tag.
+    # On-path path still renders the real tag.
     assert pc._cell_tag(summary, off_path=False).startswith("C")
 
     tip = pc._tooltip_text("82s", summary, off_path=True)
-    assert "82s" in tip and "not in range on this line" in tip
-    # Generic (no reason) fallback uses the reach phrasing, never a fold.
-    assert "doesn't reach this line" in tip
-    # The tooltip must NOT assert a fold: off-path hands may have limped/called
-    # or never entered the branch (e.g. a pure-size-mixer that raised a different
-    # size), not necessarily folded.
-    assert "folded" not in tip.lower()
-    assert "call" not in tip.lower(), "off-path tooltip must not imply a real action"
+    assert "82s" in tip and "not in hand on this line" in tip
+    # Generic (no reason) fallback is the folded wording.
+    assert "folded earlier" in tip
+    # The breakdown must NOT leak (a suppressed hand made no decision).
+    assert "call" not in tip.lower(), "suppressed tooltip must not imply a real action"
+
+
+def test_cell_low_confidence_shows_real_tag_and_dim_tooltip() -> None:
+    """A low-confidence residual is NOT suppressed: it keeps its REAL F/C/R/J tag
+    and its tooltip SHOWS the per-action breakdown PLUS the low-confidence note
+    (the strategy is shown, just dimmed)."""
+    from ui.views import preflop_chart as pc
+
+    summary = pc.aggregate_actions({"call": 0.73, "fold": 0.27})
+    summary.label = "A3o"
+    # off_path=False -> the real tag is shown (not the em-dash).
+    assert pc._cell_tag(summary, off_path=False).startswith("C")
+    tip = pc._tooltip_text(
+        "A3o",
+        summary,
+        off_path=False,
+        off_path_reason=None,
+        low_confidence=True,
+    )
+    # The real breakdown is present...
+    assert "A3o" in tip and "call 73%" in tip and "fold 27%" in tip
+    # ...plus the low-confidence note.
+    assert "rarely reached on this line" in tip
+    assert "low-confidence solver residual" in tip
+    assert "range here differs from the main line" in tip
 
 
 # --------------------------------------------------------------------------- #
-# Reason-aware off-path tooltips + reasons shim (Rule 2 GUI wiring)
+# Reason-aware suppressed tooltips + reasons shim (GUI wiring)
 # --------------------------------------------------------------------------- #
 
 
@@ -1471,71 +1511,36 @@ def test_tooltip_reason_all_in() -> None:
 
 
 def test_tooltip_reason_folded() -> None:
-    """A folded class tooltip says 'folded earlier on this line'."""
+    """A folded class tooltip says 'folded earlier — not in hand on this line'."""
     from ui.views import preflop_chart as pc
 
     summary = pc.aggregate_actions({"fold": 1.0})
     text = pc._tooltip_text("72o", summary, off_path=True, off_path_reason="folded")
-    assert "folded earlier on this line" in text
-
-
-def test_tooltip_reason_called_closed() -> None:
-    """A called-and-closed class tooltip says 'called & closed action earlier'
-    and does NOT assert a fold."""
-    from ui.views import preflop_chart as pc
-
-    summary = pc.aggregate_actions({"call": 1.0})
-    text = pc._tooltip_text(
-        "K3s", summary, off_path=True, off_path_reason="called_closed"
-    )
-    assert "called & closed action earlier" in text
-    assert "folded" not in text.lower()
-
-
-def test_tooltip_reason_low_reach_generic() -> None:
-    """A low-reach class falls back to the generic reach phrasing and NEVER
-    asserts a fold."""
-    from ui.views import preflop_chart as pc
-
-    summary = pc.aggregate_actions({"call": 0.5, "fold": 0.5})
-    text = pc._tooltip_text("J4o", summary, off_path=True, off_path_reason="low_reach")
-    assert "doesn't reach this line" in text
-    assert "reach ≈ 0%" in text
-    assert "folded" not in text.lower()
-
-
-def test_tooltip_reason_unknown_falls_back_generic() -> None:
-    """An unknown / absent reason uses the same generic phrasing (no fold
-    assertion) — the existing default behavior is preserved."""
-    from ui.views import preflop_chart as pc
-
-    summary = pc.aggregate_actions({"call": 0.5, "fold": 0.5})
-    text = pc._tooltip_text("J4o", summary, off_path=True, off_path_reason=None)
-    assert "not in range on this line" in text
-    assert "folded" not in text.lower()
+    assert "folded earlier" in text
+    assert "not in hand on this line" in text
 
 
 def test_off_path_tooltip_helper_matrix() -> None:
-    """The module-level helper renders one phrasing per reason code."""
+    """The module-level helper renders one phrasing per TERMINAL reason code
+    (only folded / all_in reach this helper under SHOW-RESIDUAL)."""
     from ui.views import preflop_chart as pc
 
     assert "already all-in earlier" in pc._off_path_tooltip("AA", "all_in")
     assert "folded earlier" in pc._off_path_tooltip("AA", "folded")
-    assert "called & closed action earlier" in pc._off_path_tooltip(
-        "AA", "called_closed"
-    )
-    assert "doesn't reach this line" in pc._off_path_tooltip("AA", "low_reach")
-    assert "doesn't reach this line" in pc._off_path_tooltip("AA", None)
+    assert "not in hand on this line" in pc._off_path_tooltip("AA", "folded")
+    # Unknown / None terminal fallback is the folded wording (no breakdown leak).
+    assert "folded earlier" in pc._off_path_tooltip("AA", None)
 
 
 def test_compute_off_path_reasons_shim_matches_primitive() -> None:
     """The reasons GUI shim returns exactly what the shared primitive does, and
-    its keys/values agree with the boolean ``compute_off_path`` shim.
+    the boolean / low-confidence shims agree with it.
 
     Line ``||p|b100r600``: SB opens (b100), BB 3-bets (r600); the actor facing
     the 3-bet is the SB (even token count), whose OWN gating node is the root
-    ``||p|``. CALLER limped 100% there (closed the action) -> off-path with
-    reason ``called_closed``; AGGRO opened 100% -> on-path.
+    ``||p|``. CALLER limped 100% there (NON-TERMINAL deviation) -> SHOWN dimmed
+    with reason ``deviation_low_conf`` (NOT suppressed); AGGRO opened 100% ->
+    on-path.
     """
     from ui.views import preflop_chart as pc
 
@@ -1559,20 +1564,23 @@ def test_compute_off_path_reasons_shim_matches_primitive() -> None:
     shim = pc.compute_off_path_reasons(state, classes, line)
     direct = pc.mark_off_path_with_reason(by_line, line, classes)
     assert shim == direct
-    assert shim["CALLER"] == "called_closed"
+    assert shim["CALLER"] == "deviation_low_conf"
     assert shim["AGGRO"] is None
-    # Boolean shim agrees: off-path exactly when the reason is not None.
+    # SUPPRESS shim: True ONLY for terminal folded/all_in -> nothing here.
     bools = pc.compute_off_path(state, classes, line)
-    for cls in classes:
-        assert bools[cls] is (shim[cls] is not None)
+    assert bools == {"CALLER": False, "AGGRO": False}
+    # Low-confidence shim: True for the shown deviation, False for on-path.
+    low = pc.compute_off_path_low_confidence(state, classes, line)
+    assert low == {"CALLER": True, "AGGRO": False}
 
 
 async def test_grid_renders_off_path_cells_for_deep_line(
     user: User, isolated_state_dir: pathlib.Path
 ) -> None:
-    """End-to-end render: the deep 4-bet line marks 82s/72o cells off-path
-    (``preflop-chart-cell-offpath`` marker + em-dash tag) while real 3-bet
-    hands render a normal action tag."""
+    """End-to-end render: the deep 4-bet line SUPPRESSES the folder (82s ->
+    ``preflop-chart-cell-offpath`` marker + em-dash tag) and DIMS the
+    flat-caller residual (72o -> ``preflop-chart-cell-lowconf`` marker), while
+    real 3-bet hands render a normal action tag."""
     from ui.state import get_state
     from ui.views import preflop_chart as pc
 
@@ -1592,15 +1600,22 @@ async def test_grid_renders_off_path_cells_for_deep_line(
     state.runner.status = "done"
     state.prefs.preflop_chart_selected_line = "||p|b200r400r1000"
 
-    # Direct render-fn check: which classes does the grid mark off-path?
+    # Direct render-fn check: 82s suppressed; 72o shown dimmed; premiums on-path.
     off = pc.compute_off_path(state, _all_169_classes(), "||p|b200r400r1000")
-    assert off["82s"] and off["72o"]
+    low = pc.compute_off_path_low_confidence(
+        state, _all_169_classes(), "||p|b200r400r1000"
+    )
+    assert off["82s"] and not off["72o"]
+    assert low["72o"] and not low["82s"]
     assert not off["AA"] and not off["QJo"]
 
     await user.open("/")
-    # The off-path cells carry the dedicated marker.
+    # The suppressed (folder) cell carries the off-path marker.
     offpath_cells = user.find(marker="preflop-chart-cell-offpath").elements
-    assert len(offpath_cells) >= 1, "expected at least one off-path cell marker"
+    assert len(offpath_cells) >= 1, "expected at least one suppressed cell marker"
+    # The dimmed (flat-caller residual) cell carries the low-conf marker.
+    lowconf_cells = user.find(marker="preflop-chart-cell-lowconf").elements
+    assert len(lowconf_cells) >= 1, "expected at least one low-conf cell marker"
     # 82s / 72o cells exist (the per-class markers are always emitted).
     assert user.find(marker="preflop-chart-cell-82s").elements
     assert user.find(marker="preflop-chart-cell-72o").elements

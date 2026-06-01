@@ -64,10 +64,14 @@ from poker_solver.preflop_offpath import (  # noqa: F401  (re-exported)
     _FOLD_LABEL,
     _LINE_TOKEN_RE,
     _OFF_PATH_REACH_FRACTION,
+    REASON_ALL_IN,
+    REASON_DEVIATION_LOW_CONF,
+    REASON_FOLDED,
     _bet_labels,
     _label_for_token,
     _line_body,
     _sibling_bet_tokens,
+    low_confidence_signal,
     mark_off_path,
     mark_off_path_with_reason,
     preflop_line_actor,
@@ -626,19 +630,21 @@ def _by_line_map(state: AppState) -> dict[str, dict[str, dict[str, float]]] | No
 def compute_off_path(
     state: AppState, hand_classes: list[str], target_hist: str | None
 ) -> dict[str, bool]:
-    """Return ``{hand_class -> off_path}`` for the selected line.
+    """Return ``{hand_class -> suppress}`` for the selected line.
 
     Thin GUI shim over :func:`poker_solver.preflop_offpath.mark_off_path`: it
     reads the per-line node map off ``state`` (via :func:`_by_line_map`) and
-    delegates the reach/fold off-path decision to the shared primitive. The
-    GUI's MARK + grey-"—" rendering is unchanged — this only moves WHERE the
-    decision is computed.
+    delegates the decision to the shared primitive. ``True`` means SUPPRESS the
+    strategy (grey it, show ``"—"``); under the SHOW-RESIDUAL policy that is
+    ``True`` ONLY for the TERMINAL classes — a hand that fold-dominated
+    (:data:`REASON_FOLDED`) or all-in-dominated (:data:`REASON_ALL_IN`) at an
+    ancestor decision node (it is out of the hand / committed).
 
-    A class is off-path when EITHER its normalized reach is below
-    :data:`_OFF_PATH_REACH_FRACTION` OR it is fold-dominant
-    (:data:`_FOLD_DOMINANT_THRESHOLD`) at an ancestor node. FAIL-SAFE: when the
-    walk isn't fully computable for any class (a prior node missing, no
-    ``_by_line`` map), nothing is greyed.
+    A NON-TERMINAL deviation (called/limped/checked/raised-a-different-size to
+    reach here) is ``False`` here — its residual is SHOWN (dimmed when reach is
+    low; see :func:`compute_off_path_low_confidence`). FAIL-SAFE: when the walk
+    isn't fully computable for any class (a prior node missing, no ``_by_line``
+    map), nothing is suppressed.
     """
     by_line = _by_line_map(state)
     return mark_off_path(by_line, target_hist, hand_classes)
@@ -652,13 +658,32 @@ def compute_off_path_reasons(
 
     Reason-aware sibling of :func:`compute_off_path`: a thin GUI shim over
     :func:`poker_solver.preflop_offpath.mark_off_path_with_reason`. ``reason``
-    is one of ``"folded"`` / ``"all_in"`` / ``"called_closed"`` / ``"low_reach"``
-    (or ``None`` for on-path). FAIL-SAFE: when the walk isn't fully computable
-    for any class (a prior node missing, no ``_by_line`` map), every class is
-    ``None`` (nothing greyed) — exactly matching :func:`compute_off_path`.
+    is one of ``"folded"`` / ``"all_in"`` (terminal -> suppressed) /
+    ``"deviation_low_conf"`` (shown-but-dimmed residual) or ``None`` (on-path,
+    shown normally). FAIL-SAFE: when the walk isn't fully computable for any
+    class (a prior node missing, no ``_by_line`` map), every class is ``None``.
     """
     by_line = _by_line_map(state)
     return mark_off_path_with_reason(by_line, target_hist, hand_classes)
+
+
+def compute_off_path_low_confidence(
+    state: AppState, hand_classes: list[str], target_hist: str | None
+) -> dict[str, bool]:
+    """Return ``{hand_class -> low_confidence}`` for the selected line.
+
+    Thin GUI shim over
+    :func:`poker_solver.preflop_offpath.low_confidence_signal`. ``True`` exactly
+    for the NON-TERMINAL deviations whose normalized reach is below
+    :data:`_OFF_PATH_REACH_FRACTION` (reason
+    :data:`REASON_DEVIATION_LOW_CONF`) — the chart SHOWS their real residual but
+    DIMS it (lower opacity + a "rarely reached on this line — low-confidence
+    solver residual" tooltip). Suppressed (folded / all_in) and on-path classes
+    are ``False`` here. FAIL-SAFE: nothing is dimmed when the walk isn't
+    computable.
+    """
+    by_line = _by_line_map(state)
+    return low_confidence_signal(by_line, target_hist, hand_classes)
 
 
 def _chart_status(state: AppState) -> str:
@@ -1126,18 +1151,24 @@ def _render_grid(state: AppState) -> None:
     # facing-action charts keep "C"/"Call" for a genuine call.
     selected_line = _selected_line(state)
     is_open_root = _is_open_root_line(selected_line)
-    # Off-path greying: a class whose reach at the displayed node is ~0 (it
-    # folded out earlier on this line) stores a meaningless strategy there, so
-    # mark it "not in range" rather than painting a misleading 99% call/raise.
-    # Computed ONCE for the whole grid; FAILs SAFE (no greying) when reach
-    # isn't fully computable — see compute_off_path.
+    # SHOW-RESIDUAL off-path classification (computed ONCE for the whole grid;
+    # FAILs SAFE — nothing suppressed/dimmed — when the reach walk isn't fully
+    # computable; see compute_off_path):
+    #   * ``off_path`` (SUPPRESS) is True ONLY for the TERMINAL hands (folded /
+    #     all_in at an ancestor): they are out of the hand, so we grey them and
+    #     show ``"—"`` (no strategy).
+    #   * ``low_conf`` is True for NON-TERMINAL deviations that are rarely
+    #     reached on this line: we KEEP and SHOW their real residual but DIM it.
+    #   * everything else shows its strategy normally.
     all_classes = [hand_class_at(r, c) for r in range(13) for c in range(13)]
     off_path = compute_off_path(state, all_classes, selected_line)
-    # Reason-aware off-path: drives a precise tooltip (already-all-in / folded /
-    # called-&-closed / generic low-reach). Shares the SAME walk + fail-safe as
-    # ``compute_off_path``; ``off_path[cls]`` is true exactly when the reason is
-    # not None, so the grey-"—" rendering is unchanged.
+    # Reason-aware: drives the precise tooltip (already-all-in / folded /
+    # low-confidence residual). Shares the SAME walk + fail-safe as
+    # ``compute_off_path`` (``off_path[cls]`` is True exactly when the reason is
+    # folded/all_in).
     off_reasons = compute_off_path_reasons(state, all_classes, selected_line)
+    # Parallel dim signal for the shown-but-rarely-reached residuals.
+    low_conf = compute_off_path_low_confidence(state, all_classes, selected_line)
 
     with ui.element("div").style(
         f"display:grid;grid-template-columns:repeat(13, {_CELL_PX}px);"
@@ -1154,6 +1185,7 @@ def _render_grid(state: AppState) -> None:
                     is_open_root=is_open_root,
                     off_path=off_path.get(cls, False),
                     off_path_reason=off_reasons.get(cls),
+                    low_confidence=low_conf.get(cls, False),
                 )
 
 
@@ -1165,34 +1197,47 @@ def _render_cell(
     is_open_root: bool = False,
     off_path: bool = False,
     off_path_reason: str | None = None,
+    low_confidence: bool = False,
 ) -> None:
-    """Render a single matrix cell.
+    """Render a single matrix cell under the SHOW-RESIDUAL policy.
 
-    ``off_path`` marks a class whose reach at the displayed node is ~0 (it
-    folded out earlier on this line). Such a cell stores a meaningless
-    strategy, so we render it like the faded/empty cell — ``var(--ps-faded)``
-    background, ``"—"`` tag, dim label, "not in range here" tooltip — rather
-    than the misleading raw fold/call/raise blend. It stays inside the existing
-    color scheme (no new colors) and is visually distinct from a semantic fold.
+    ``off_path`` (SUPPRESS) marks a TERMINAL class — it FOLDED or went ALL-IN at
+    an ancestor, so it is out of the hand on this line and stores no real
+    decision. We render it like the faded/empty cell — ``var(--ps-faded)``
+    background, ``"—"`` tag, dim label — with a reason-aware "not in hand on this
+    line" tooltip (``off_path_reason`` is ``"folded"`` or ``"all_in"`` here).
 
-    ``off_path_reason`` (``"folded"`` / ``"all_in"`` / ``"called_closed"`` /
-    ``"low_reach"`` / ``None``) refines the off-path tooltip wording only; the
-    grey-"—" rendering is identical regardless of the reason.
+    ``low_confidence`` marks a NON-TERMINAL deviation (it called/limped/checked/
+    raised-a-different-size to reach here) that is RARELY reached on this line. We
+    SHOW its REAL strategy (its true fold/call/raise/jam color + letter tag — NOT
+    overwritten) but DIM it (reduced opacity) and add a "rarely reached on this
+    line — low-confidence solver residual" tooltip. This is the A3o/K3s case: the
+    arriving range differs off the main line, so the residual is genuinely
+    informative and must NOT be discarded.
+
+    Everything else shows its strategy normally. ``off_path`` and
+    ``low_confidence`` are mutually exclusive (a suppressed terminal hand is never
+    also a shown low-conf residual).
     """
     ui = _import_nicegui()
     color = cell_color_css(summary)
     # F04: empty cells fall back to a NEUTRAL grey anchor (``_COLOR_EMPTY``)
     # — re-route that to the theme var so an unsolved chart isn't dark-on-dark
-    # in light mode. Non-empty cells keep their semantic fold/call/raise/jam
-    # blend (``cell_color_rgb`` is unit-tested).
+    # in light mode. SUPPRESSED (terminal) cells are greyed faded; a low-conf
+    # residual KEEPS its semantic fold/call/raise/jam color (only the opacity is
+    # dimmed below) so the user can still read the real strategy.
     if summary.empty or off_path:
         color = "var(--ps-faded)"
-    tag = _cell_tag(summary, is_open_root=is_open_root, off_path=off_path)
+    tag = _cell_tag(
+        summary, is_open_root=is_open_root, off_path=off_path
+    )
     selected = _selected_cell_label(state) == hand_class
     border = "var(--ps-cell-border-sel)" if selected else "var(--ps-cell-border)"
     cell_marker = f"preflop-chart-cell preflop-chart-cell-{hand_class}"
     if off_path:
         cell_marker = f"{cell_marker} preflop-chart-cell-offpath"
+    elif low_confidence:
+        cell_marker = f"{cell_marker} preflop-chart-cell-lowconf"
 
     def _on_click(_event: object = None, cls: str = hand_class) -> None:
         _set_selected_cell_label(state, cls)
@@ -1206,16 +1251,23 @@ def _render_cell(
         except Exception:  # noqa: BLE001
             logger.exception("preflop chart cell click handler raised")
 
+    # A low-confidence residual is dimmed via opacity (the existing dim mechanism)
+    # while KEEPING its real color + tag — the user still reads the solver's
+    # strategy, just visibly faded. Suppressed/empty cells render at full opacity
+    # on the faded background (their "—" already signals out-of-hand).
+    opacity = "0.45" if (low_confidence and not off_path) else "1"
     style = (
         f"width:{_CELL_PX}px;height:{_CELL_PX}px;"
         f"background:{color};color:var(--ps-cell-label);"
-        f"border:1px solid {border};"
+        f"border:1px solid {border};opacity:{opacity};"
         f"display:flex;flex-direction:column;justify-content:space-between;"
         f"padding:2px 3px;font-size:10px;cursor:pointer;"
         f"font-family:'SF Pro',Inter,sans-serif"
     )
-    # Off-path classes get a dim label (same faded var the cell uses) so the
-    # cell reads as "not in range" rather than a real, actionable strategy.
+    # Suppressed (terminal) classes get a dim label (same faded var the cell
+    # uses) so the cell reads as "not in the hand" rather than a real, actionable
+    # strategy. A low-conf residual keeps the normal label/tag colors (its
+    # opacity dim does the visual de-emphasis).
     label_color = "var(--ps-text-fainter)" if off_path else "var(--ps-cell-label)"
     tag_color = "var(--ps-text-fainter)" if off_path else "var(--ps-cell-tag)"
     with (
@@ -1239,6 +1291,7 @@ def _render_cell(
                 is_open_root=is_open_root,
                 off_path=off_path,
                 off_path_reason=off_path_reason,
+                low_confidence=low_confidence,
             )
         )
 
@@ -1252,9 +1305,11 @@ def _cell_tag(
     is a *limp* (completing the small blind), so it is tagged ``L`` rather than
     ``C``. Facing-action charts keep ``C`` for a genuine call.
 
-    Off-path classes (reach ~0 at the displayed node) get the em-dash ``"—"``
-    rather than F/C/R/J — the stored strategy is meaningless there, so we must
-    not imply a real fold/call/raise/jam decision.
+    SUPPRESSED / out-of-hand classes (``off_path=True`` — folded or all-in at an
+    ancestor) get the em-dash ``"—"`` rather than F/C/R/J: they made no decision
+    on this line, so we must not imply a fold/call/raise/jam. A low-confidence
+    residual is NOT off_path, so it keeps its real F/C/R/J letter tag (the dim is
+    applied via opacity in :func:`_render_cell`, not by blanking the tag).
     """
     if off_path:
         return "—"
@@ -1272,34 +1327,37 @@ def _cell_tag(
 
 
 def _off_path_tooltip(hand_class: str, reason: str | None = None) -> str:
-    """Render the off-path tooltip text, reason-aware.
+    """Render the SUPPRESSED (out-of-hand) tooltip text, reason-aware.
 
-    The wording is tied to WHY the class is off-path on this line:
-      * ``all_in``        -> "already all-in earlier"
-      * ``folded``        -> "folded earlier on this line"
-      * ``called_closed`` -> "called & closed action earlier"
-      * ``low_reach`` / unknown -> the generic reach phrasing (NEVER asserts a
-        fold — size-mixers and flat-callers are off-path here without folding).
+    Only the two TERMINAL reasons reach this helper (a hand that is out of the
+    hand on this line and shows no strategy):
+      * ``all_in`` -> "already all-in earlier"
+      * ``folded`` / unknown -> "folded earlier — not in hand on this line"
+
+    (A low-confidence residual is NOT suppressed — it keeps the normal per-action
+    breakdown plus a low-confidence note; see :func:`_tooltip_text`.)
     """
     if reason == "all_in":
         return (
-            f"{hand_class} — not in range on this line "
+            f"{hand_class} — not in hand on this line "
             "(already all-in earlier)"
         )
-    if reason == "folded":
-        return (
-            f"{hand_class} — not in range on this line "
-            "(folded earlier on this line)"
-        )
-    if reason == "called_closed":
-        return (
-            f"{hand_class} — not in range on this line "
-            "(called & closed action earlier)"
-        )
-    # low_reach / unknown: generic reach phrasing; never claim a fold.
+    # folded / unknown terminal: the hand folded earlier and is out of the hand.
     return (
-        f"{hand_class} — not in range on this line "
-        "(doesn't reach this line; reach ≈ 0%)"
+        f"{hand_class} — folded earlier — not in hand on this line"
+    )
+
+
+def _low_confidence_note() -> str:
+    """The dim-residual tooltip suffix for a rarely-reached deviation.
+
+    The strategy IS shown (it is the solver's real residual); this note tells the
+    user it is reached rarely on this line and that the arriving range — and thus
+    the best response — differs from the main line.
+    """
+    return (
+        "rarely reached on this line — low-confidence solver residual "
+        "(range here differs from the main line)"
     )
 
 
@@ -1310,19 +1368,23 @@ def _tooltip_text(
     is_open_root: bool = False,
     off_path: bool = False,
     off_path_reason: str | None = None,
+    low_confidence: bool = False,
 ) -> str:
-    """Build the hover tooltip for one cell.
+    """Build the hover tooltip for one cell under the SHOW-RESIDUAL policy.
 
     On the OPEN/root chart the engine's "call" action is relabeled to
     "limp (complete the SB)" since completing the small blind is a limp, not a
     call; facing-action charts leave the raw "call" label untouched.
 
-    Off-path classes (reach ~0 at the displayed node) get a "not in range on
-    this line" tooltip instead of the per-action breakdown — that breakdown is
-    meaningless when the class never arrives at this node. The exact wording is
-    reason-aware (see :func:`_off_path_tooltip`): all-in / folded / called-&-
-    closed / generic-low-reach. The generic fallback does NOT assert a fold,
-    since size-mixers and flat-callers are off-path here without ever folding.
+    SUPPRESSED (out-of-hand) classes (``off_path=True`` — folded or all-in at an
+    ancestor) get a reason-aware "not in hand on this line" tooltip instead of
+    the per-action breakdown (see :func:`_off_path_tooltip`).
+
+    A ``low_confidence`` cell SHOWS the normal per-action breakdown (the solver's
+    real residual) and APPENDS the low-confidence note (:func:`_low_confidence_note`)
+    so the user knows it is rarely reached and that the arriving range differs
+    from the main line. The breakdown itself is unchanged — the residual is NOT
+    overwritten.
     """
     if off_path:
         return _off_path_tooltip(hand_class, off_path_reason)
@@ -1335,6 +1397,8 @@ def _tooltip_text(
             parts.append(f"limp (complete the SB) {pct}%")
         else:
             parts.append(f"{label} {pct}%")
+    if low_confidence:
+        parts.append(_low_confidence_note())
     return " · ".join(parts)
 
 
