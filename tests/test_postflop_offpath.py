@@ -572,13 +572,13 @@ def test_real_river_solve_smoke():
     phs = res.per_history_strategy
     assert phs, "solve produced no per_history_strategy"
 
-    board_str = "2h7dTcJs5c"
-    # Root keys: street == "r", empty history, this board.
-    root_combos = [
-        k.split("|")[0]
-        for k in phs
-        if k.split("|")[1] == board_str and k.split("|")[3] == ""
-    ]
+    # The board is SORTED by card-int in the key, so recover it from a root key
+    # rather than hardcoding the sort order (e.g. 5c sorts before 7d).
+    root_keys = [k for k in phs if k.split("|")[3] == ""]
+    assert root_keys, "no river-root keys found"
+    board_str = root_keys[0].split("|")[1]
+    assert len(board_str) == 10, f"expected a 5-card river board, got {board_str!r}"
+    root_combos = [k.split("|")[0] for k in root_keys]
     assert root_combos, "no river-root combos found"
     hero_range = {c: 1.0 for c in root_combos}
 
@@ -591,7 +591,10 @@ def test_real_river_solve_smoke():
     assert phs == snapshot
 
     # A combo holding a board card (e.g. one with Tc) is off-path at the root.
-    blocked = [c for c in root_combos if "Tc" in {c[:2], c[2:4]}]
+    board_cards = {board_str[i : i + 2] for i in range(0, len(board_str), 2)}
+    blocked = [
+        c for c in root_combos if {c[:2], c[2:4]} & board_cards
+    ]
     if blocked:
         marks = mark_off_path(phs, hero_range, board=board_str, history="")
         for c in blocked:
@@ -600,3 +603,15 @@ def test_real_river_solve_smoke():
     # Cleaning preserves row lengths (schema) for every key.
     for key, row in cleaned.items():
         assert len(row) == len(phs[key])
+
+    # The cleaner is neither a no-op nor an over-folder: at least one root row
+    # is preserved (an in-range combo keeps a real strategy), proving the
+    # corrected key parsing reaches real solver output without folding the
+    # whole node. (A pure-river subgame has no cross-street nodes; the
+    # same-street/cross-street split is exercised by the synthetic tests.)
+    root_rows_preserved = [
+        cleaned[k] == phs[k] for k in root_keys if not (
+            {k.split("|")[0][:2], k.split("|")[0][2:4]} & board_cards
+        )
+    ]
+    assert any(root_rows_preserved), "cleaner over-folded every root row"
