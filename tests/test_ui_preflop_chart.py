@@ -1574,6 +1574,217 @@ def test_compute_off_path_reasons_shim_matches_primitive() -> None:
     assert low == {"CALLER": True, "AGGRO": False}
 
 
+# --------------------------------------------------------------------------- #
+# Off-path color-by-prior-action: a SUPPRESSED cell is tinted by what it
+# SHOULD'VE done before going off-path (folded -> grey, all-in -> jam dark-red),
+# NOT a single flat grey for both. This is the core requirement.
+# --------------------------------------------------------------------------- #
+
+
+def test_off_path_color_folded_vs_allin_differ() -> None:
+    """The CORE ask: a folded cell and an already-all-in cell must NOT be the
+    same color. Folded reads from the fold-grey family; all-in from the jam
+    dark-red family — visually opposite, not one shared flat grey."""
+    from ui.views import preflop_chart as pc
+
+    folded = pc.off_path_cell_rgb("folded")
+    allin = pc.off_path_cell_rgb("all_in")
+    # Distinct colors — the whole point.
+    assert folded != allin, "folded and all-in off-path cells must differ"
+
+    # Folded is in the grey family: r ~= g ~= b (achromatic).
+    fr, fg, fb = folded
+    assert abs(fr - fg) <= 6 and abs(fg - fb) <= 6, f"folded should be ~grey, got {folded}"
+
+    # All-in is in the jam (dark-red) family: red channel dominates.
+    ar, ag, ab = allin
+    assert ar > ag and ar > ab, f"all-in should be red-dominant, got {allin}"
+    # And it leans toward the dark-red JAM anchor, not the grey fold anchor.
+    assert ar > fr or (ag < fg and ab < fb), "all-in must read as the jam family"
+
+    # CSS strings differ too (what actually lands on the element background).
+    assert pc.off_path_cell_css("folded") != pc.off_path_cell_css("all_in")
+    # Unknown / None terminal falls back to the fold-grey family (no red leak).
+    assert pc.off_path_cell_rgb(None) == folded
+
+
+def test_off_path_marker_per_reason_distinct() -> None:
+    """folded -> ``preflop-chart-cell-folded``; all_in -> ``preflop-chart-cell-allin``.
+    Distinct, stable markers so the two terminal situations are independently
+    addressable/testable; None falls back to the folded marker."""
+    from ui.views import preflop_chart as pc
+
+    assert pc.off_path_cell_marker("folded") == "preflop-chart-cell-folded"
+    assert pc.off_path_cell_marker("all_in") == "preflop-chart-cell-allin"
+    assert pc.off_path_cell_marker("folded") != pc.off_path_cell_marker("all_in")
+    assert pc.off_path_cell_marker(None) == "preflop-chart-cell-folded"
+
+
+def test_off_path_color_in_jam_and_fold_families() -> None:
+    """Tie the off-path tints to the action palette they reuse: the all-in tint
+    sits between the JAM anchor and the empty background; the folded tint sits
+    between the FOLD anchor and the empty background."""
+    from ui.views import preflop_chart as pc
+
+    fr, fg, fb = pc.off_path_cell_rgb("folded")
+    # Folded grey: each channel between empty (28) and fold anchor (100).
+    for ch in (fr, fg, fb):
+        assert pc._COLOR_EMPTY[0] <= ch <= pc._COLOR_FOLD[0]
+
+    ar, _, _ = pc.off_path_cell_rgb("all_in")
+    # All-in red channel between empty (28) and jam red anchor (140).
+    assert pc._COLOR_EMPTY[0] <= ar <= pc._COLOR_JAM[0]
+
+
+async def test_grid_off_path_folded_and_allin_render_distinct_colors(
+    user: User, isolated_state_dir: pathlib.Path
+) -> None:
+    """End-to-end: on a synthetic deep line that has BOTH a folded-terminal hand
+    (82s) AND an already-all-in-terminal hand (a hand that jammed pre-3bet), the
+    two cells render with DIFFERENT background colors + DIFFERENT reason markers
+    (``-folded`` grey vs ``-allin`` jam-red) — not one shared flat grey."""
+    from ui.state import get_state
+    from ui.views import preflop_chart as pc
+
+    await user.open("/")
+    state = get_state()
+
+    classes = _all_169_classes()
+    line = "||p|b200r400r1000"
+
+    def node_b200(cls: str) -> dict[str, float]:
+        if cls == "82s":  # folds the open -> terminal FOLDED
+            return {"fold": 1.0, "call": 0.0, "open_2": 0.0, "all_in": 0.0}
+        if cls == "AA":  # jams the open -> terminal ALL-IN (committed)
+            return {"fold": 0.0, "call": 0.0, "open_2": 0.0, "all_in": 1.0}
+        return {"fold": 0.0, "call": 1.0, "open_2": 0.0, "all_in": 0.0}
+
+    by_line = {
+        "||p|": {c: {"fold": 0.0, "call": 0.5, "open_2": 0.5} for c in classes},
+        "||p|b200": {c: node_b200(c) for c in classes},
+        "||p|b200r400": {c: {"fold": 0.0, "call": 1.0} for c in classes},
+        "||p|b200r400r1000": {
+            c: {"fold": 0.0, "call": 0.99, "open_2": 0.01} for c in classes
+        },
+    }
+    lines = sorted(by_line, key=lambda h: (len(h), h))
+    state.runner.preflop_chart_result = {
+        "per_class": by_line[lines[0]],
+        "actions": ["fold", "call", "open_2", "all_in"],
+        "iterations": 100,
+        "wallclock_seconds": 0.5,
+        "available_lines": lines,
+        "_by_line": by_line,
+    }
+    state.runner._mode = "preflop_chart"
+    state.runner.status = "done"
+    state.prefs.preflop_chart_selected_line = line
+
+    # Reason check at the render-fn level: 82s folded, AA already all-in.
+    reasons = pc.compute_off_path_reasons(state, classes, line)
+    assert reasons["82s"] == "folded"
+    assert reasons["AA"] == "all_in"
+
+    await user.open("/")
+    # Reason-specific markers both present and distinct.
+    folded_cells = user.find(marker="preflop-chart-cell-folded").elements
+    allin_cells = user.find(marker="preflop-chart-cell-allin").elements
+    assert folded_cells, "expected at least one folded-tinted off-path cell"
+    assert allin_cells, "expected at least one all-in-tinted off-path cell"
+
+    # Pull the rendered background off the 82s (folded) and AA (all-in) cells.
+    fold_cell = user.find(marker="preflop-chart-cell-82s").elements
+    jam_cell = user.find(marker="preflop-chart-cell-AA").elements
+    assert fold_cell and jam_cell
+    fold_bg = next(iter(fold_cell))._style.get("background")
+    jam_bg = next(iter(jam_cell))._style.get("background")
+    assert fold_bg == pc.off_path_cell_css("folded")
+    assert jam_bg == pc.off_path_cell_css("all_in")
+    # The CORE requirement: the two backgrounds are NOT identical (not flat grey).
+    assert fold_bg != jam_bg, "folded and all-in off-path cells must not share a color"
+
+
+async def test_grid_real_blueprint_offpath_colors_at_4bet(
+    user: User, isolated_state_dir: pathlib.Path
+) -> None:
+    """REAL-ENGINE 200BB pin against ``||p|b500r2100r5300`` (a 4-bet line):
+      * a fold-the-open hand (72o) renders FOLDED-tinted (grey family) with the
+        ``-folded`` marker;
+      * A3o / K3s render as SHOWN-DIMMED deviations (``-lowconf`` marker, real
+        strategy kept) — NOT suppressed/greyed.
+    This is the user's stated case: previously-folded hands look distinct from
+    previously-deviated hands on the same line."""
+    import poker_solver._rust as _rust
+    from poker_solver.hunl import HUNLConfig, Street, _serialize_hunl_config
+    from ui.state import SolveRunner, get_state
+    from ui.views import preflop_chart as pc
+
+    config = HUNLConfig(
+        starting_stack=200 * 100,
+        small_blind=50,
+        big_blind=100,
+        ante=0,
+        starting_street=Street.PREFLOP,
+        initial_board=(),
+        initial_pot=0,
+        initial_contributions=(0, 0),
+        initial_hole_cards=(),
+        abstraction=None,
+    )
+    config_json = _serialize_hunl_config(config)
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    equity_path = repo_root / "assets" / "preflop_equity_169x169.npz"
+    assert equity_path.exists()
+
+    out = _rust.solve_hunl_preflop_rvr_class169(
+        config_json, str(equity_path), 200, 1.5, 0.0, 2.0, None, None, None, None
+    )
+    by_line = SolveRunner._project_preflop_by_line(out, class169=True)
+    line = "||p|b500r2100r5300"
+    assert line in by_line, "expected the 4-bet line to be reachable at 200BB"
+    lines = sorted(by_line, key=lambda h: (len(h), h))
+
+    await user.open("/")
+    state = get_state()
+    state.runner.preflop_chart_result = {
+        "per_class": by_line[lines[0]],
+        "actions": ["fold", "call", "open_2", "open_3", "open_4", "open_5", "all_in"],
+        "iterations": 200,
+        "wallclock_seconds": 1.5,
+        "available_lines": lines,
+        "_by_line": by_line,
+    }
+    state.runner._mode = "preflop_chart"
+    state.runner.status = "done"
+    state.prefs.preflop_chart_selected_line = line
+
+    classes = _all_169_classes()
+    reasons = pc.compute_off_path_reasons(state, classes, line)
+    # The folder (72o) is terminal-folded; A3o/K3s are shown-dimmed deviations.
+    assert reasons["72o"] == "folded"
+    assert reasons["A3o"] == "deviation_low_conf"
+    assert reasons["K3s"] == "deviation_low_conf"
+
+    await user.open("/")
+    # 72o carries the FOLDED reason marker + the folded (grey) tint.
+    assert user.find(marker="preflop-chart-cell-folded").elements
+    fold_cell = next(iter(user.find(marker="preflop-chart-cell-72o").elements))
+    assert "preflop-chart-cell-folded" in fold_cell._markers
+    assert fold_cell._style.get("background") == pc.off_path_cell_css("folded")
+
+    # A3o / K3s are SHOWN dimmed (low-conf), NOT suppressed-grey: they keep their
+    # real (non-faded) action color and carry the low-conf marker.
+    for dev in ("A3o", "K3s"):
+        cell = next(iter(user.find(marker=f"preflop-chart-cell-{dev}").elements))
+        assert "preflop-chart-cell-lowconf" in cell._markers
+        assert "preflop-chart-cell-folded" not in cell._markers
+        assert "preflop-chart-cell-allin" not in cell._markers
+        # Dimmed via opacity, but the background is the REAL action color, not the
+        # faded off-path tint.
+        assert cell._style.get("opacity") == "0.45"
+        assert cell._style.get("background") != pc.off_path_cell_css("folded")
+
+
 async def test_grid_renders_off_path_cells_for_deep_line(
     user: User, isolated_state_dir: pathlib.Path
 ) -> None:

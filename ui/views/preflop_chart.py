@@ -226,6 +226,64 @@ def cell_color_css(summary: CellSummary) -> str:
     return f"rgb({r},{g},{b})"
 
 
+# Fade factor for a SUPPRESSED (terminal) off-path cell: how far its prior-action
+# anchor is pulled toward the empty/neutral background. The cell still reads as
+# clearly "off" (dim + em-dash tag) but its HUE now encodes what it should've
+# done before going off-path — a folded hand (grey) vs an already-all-in hand
+# (dark-red) are VISUALLY OPPOSITE at a glance (the core ask) instead of both a
+# flat faded grey.
+_OFF_PATH_FADE: float = 0.45
+
+
+def off_path_cell_rgb(reason: str | None) -> tuple[int, int, int]:
+    """Background RGB for a SUPPRESSED (terminal) off-path cell, tinted by its
+    PRIOR (should've-been) action.
+
+    Reason -> prior-action anchor:
+      * :data:`REASON_FOLDED`  -> :data:`_COLOR_FOLD` (grey)  — folded earlier.
+      * :data:`REASON_ALL_IN`  -> :data:`_COLOR_JAM`  (dark-red) — already all-in.
+      * anything else (``None`` / unknown terminal) -> fold-grey fallback.
+
+    The anchor is blended toward :data:`_COLOR_EMPTY` by ``1 - _OFF_PATH_FADE`` so
+    the cell is faded (signals "off-path") yet keeps the prior-action hue. The two
+    terminal hues are deliberately opposite: grey (folded) vs dark-red (all-in).
+    """
+    # all-in -> jam dark-red; folded / unknown terminal -> fold-grey family.
+    anchor = _COLOR_JAM if reason == REASON_ALL_IN else _COLOR_FOLD
+    p = _OFF_PATH_FADE
+    r = int(round(anchor[0] * p + _COLOR_EMPTY[0] * (1.0 - p)))
+    g = int(round(anchor[1] * p + _COLOR_EMPTY[1] * (1.0 - p)))
+    b = int(round(anchor[2] * p + _COLOR_EMPTY[2] * (1.0 - p)))
+    return (r, g, b)
+
+
+def off_path_cell_css(reason: str | None) -> str:
+    """CSS background color for a SUPPRESSED off-path cell, tinted by prior action.
+
+    Wraps :func:`off_path_cell_rgb`. Folded cells read grey, already-all-in cells
+    read dark-red — distinct hues so the two terminal situations are no longer
+    conflated into one flat grey.
+    """
+    r, g, b = off_path_cell_rgb(reason)
+    return f"rgb({r},{g},{b})"
+
+
+def off_path_cell_marker(reason: str | None) -> str:
+    """Stable per-reason CSS marker class for a SUPPRESSED off-path cell.
+
+    Distinguishes the two terminal situations for testability + styling:
+      * :data:`REASON_ALL_IN`  -> ``"preflop-chart-cell-allin"``
+      * :data:`REASON_FOLDED` / unknown -> ``"preflop-chart-cell-folded"``
+
+    The legacy ``"preflop-chart-cell-offpath"`` marker is still emitted alongside
+    (see :func:`_render_cell`) so existing call sites/tests keying on it stay
+    green; this adds the finer-grained, reason-specific class.
+    """
+    if reason == REASON_ALL_IN:
+        return "preflop-chart-cell-allin"
+    return "preflop-chart-cell-folded"
+
+
 # -----------------------------------------------------------------------------
 # Per-class chart projection from the engine result
 # -----------------------------------------------------------------------------
@@ -1203,9 +1261,13 @@ def _render_cell(
 
     ``off_path`` (SUPPRESS) marks a TERMINAL class — it FOLDED or went ALL-IN at
     an ancestor, so it is out of the hand on this line and stores no real
-    decision. We render it like the faded/empty cell — ``var(--ps-faded)``
-    background, ``"—"`` tag, dim label — with a reason-aware "not in hand on this
-    line" tooltip (``off_path_reason`` is ``"folded"`` or ``"all_in"`` here).
+    decision. We render it FADED (the dim still signals "off-path") but TINTED by
+    its PRIOR (should've-been) action: a folded hand reads grey
+    (:data:`_COLOR_FOLD`), an already-all-in hand reads dark-red
+    (:data:`_COLOR_JAM`) — see :func:`off_path_cell_css`. It keeps the ``"—"`` tag
+    + dim label + a reason-aware "not in hand on this line" tooltip
+    (``off_path_reason`` is ``"folded"`` or ``"all_in"`` here). Folded (grey) vs
+    all-in (dark-red) are now VISUALLY OPPOSITE instead of identical flat grey.
 
     ``low_confidence`` marks a NON-TERMINAL deviation (it called/limped/checked/
     raised-a-different-size to reach here) that is RARELY reached on this line. We
@@ -1223,11 +1285,18 @@ def _render_cell(
     color = cell_color_css(summary)
     # F04: empty cells fall back to a NEUTRAL grey anchor (``_COLOR_EMPTY``)
     # — re-route that to the theme var so an unsolved chart isn't dark-on-dark
-    # in light mode. SUPPRESSED (terminal) cells are greyed faded; a low-conf
-    # residual KEEPS its semantic fold/call/raise/jam color (only the opacity is
-    # dimmed below) so the user can still read the real strategy.
-    if summary.empty or off_path:
+    # in light mode.
+    if summary.empty:
         color = "var(--ps-faded)"
+    elif off_path:
+        # SUPPRESSED (terminal) cells are faded BUT color-coded by their PRIOR
+        # (should've-been) action: a hand that FOLDED earlier reads grey, a hand
+        # that was already ALL-IN reads dark-red — visually opposite at a glance,
+        # so the two terminal situations are no longer conflated into one flat
+        # grey. A low-conf residual (below) instead KEEPS its semantic
+        # fold/call/raise/jam color (only the opacity is dimmed) so the user can
+        # still read the real strategy.
+        color = off_path_cell_css(off_path_reason)
     tag = _cell_tag(
         summary, is_open_root=is_open_root, off_path=off_path
     )
@@ -1235,7 +1304,13 @@ def _render_cell(
     border = "var(--ps-cell-border-sel)" if selected else "var(--ps-cell-border)"
     cell_marker = f"preflop-chart-cell preflop-chart-cell-{hand_class}"
     if off_path:
-        cell_marker = f"{cell_marker} preflop-chart-cell-offpath"
+        # Legacy ``...-offpath`` marker stays (existing tests/styling key on it) +
+        # a reason-specific marker (``...-folded`` / ``...-allin``) so folded vs
+        # all-in cells are independently addressable/testable.
+        cell_marker = (
+            f"{cell_marker} preflop-chart-cell-offpath "
+            f"{off_path_cell_marker(off_path_reason)}"
+        )
     elif low_confidence:
         cell_marker = f"{cell_marker} preflop-chart-cell-lowconf"
 
