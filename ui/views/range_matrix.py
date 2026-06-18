@@ -38,6 +38,13 @@ import numpy as np
 
 from poker_solver.card import RANKS, Card
 from poker_solver.hunl import HUNLState
+from ui.offpath_render import (
+    is_low_confidence_reason,
+    is_suppress_reason,
+    off_path_cell_css,
+    off_path_cell_marker,
+    off_path_cell_opacity,
+)
 from ui.views._cards import board_html
 
 if TYPE_CHECKING:
@@ -499,15 +506,23 @@ def cell_rgb_for_action_freqs(
     )
 
 
-def _cell_tag(summary: CellSummary) -> str:
+def _cell_tag(summary: CellSummary, cell: _CellRender | None = None) -> str:
     """Return the 2-letter + percentage tag rendered in the cell footer.
 
     Per ``pr10a_spec.md`` §4.4:
       * "R xx%" / "C xx%" / "F xx%" when the dominant action > 50%;
       * "MIX" when no action exceeds 50%;
       * "BLK" when every combo is board-blocked.
+
+    SHOW-RESIDUAL: a SUPPRESSED (out-of-hand) cell — folded / all-in at an
+    ancestor — gets the em-dash ``"—"`` (it made no decision on this line, so we
+    must not imply a fold/call/raise), exactly as the preflop chart does. A
+    low-confidence residual is NOT suppressed, so it keeps its real R/C/F/MIX
+    tag (the dim is applied via opacity in ``_cell_style``, not by blanking).
     """
 
+    if cell is not None and cell.off_path:
+        return "—"
     if summary.blocked:
         return "BLK"
     if summary.out_of_range or summary.empty:
@@ -524,20 +539,43 @@ def _cell_tag(summary: CellSummary) -> str:
     return "MIX"
 
 
-def _tooltip_text(hand_class: str, summary: CellSummary) -> str:
+def _tooltip_text(
+    hand_class: str, summary: CellSummary, cell: _CellRender | None = None
+) -> str:
     """Build the hover tooltip per spec §3.3 (numbers-always-visible-
-    on-hover principle, locked in ``ui_design_principles.md`` §2.5)."""
+    on-hover principle, locked in ``ui_design_principles.md`` §2.5).
 
+    SHOW-RESIDUAL: a SUPPRESSED (out-of-hand) cell gets a reason-aware
+    "not in hand on this line" tooltip (folded / already all-in) instead of the
+    per-action breakdown — matching the preflop chart. A low-confidence residual
+    SHOWS the normal breakdown and APPENDS a "rarely reached — low-confidence
+    solver residual (range here differs)" note (the strategy is the solver's real
+    residual; it is NOT overwritten).
+    """
+
+    if cell is not None and cell.off_path:
+        if cell.off_path_reason == "all_in":
+            return (
+                f"{hand_class} — not in hand on this line "
+                "(all-in / committed earlier)"
+            )
+        return f"{hand_class} — folded earlier — not in hand on this line"
     if summary.blocked:
         return f"{hand_class}: all combos blocked by board"
     if summary.out_of_range or summary.empty:
         return f"{hand_class}: out of range"
-    return (
+    base = (
         f"{hand_class} ({summary.combo_count} combos): "
         f"{int(round(summary.raise_ * 100))}% raise · "
         f"{int(round(summary.call * 100))}% call · "
         f"{int(round(summary.fold * 100))}% fold"
     )
+    if cell is not None and cell.low_confidence:
+        base += (
+            " · rarely reached — low-confidence solver residual "
+            "(range here differs)"
+        )
+    return base
 
 
 # -- NiceGUI rendering --------------------------------------------------------
@@ -743,12 +781,33 @@ def _show_frequencies(state: AppState) -> bool:
 
 @dataclass
 class _CellRender:
-    """Internal helper: everything render() needs to draw one cell."""
+    """Internal helper: everything render() needs to draw one cell.
+
+    The off-path fields wire the shipped SHOW-RESIDUAL policy
+    (``poker_solver.postflop_offpath``) onto the cell so deep postflop nodes
+    render consistently with the preflop chart:
+
+      * ``off_path`` (SUPPRESS) — every in-range combo of this class is OUT OF
+        HAND (folded / all-in / board-blocked at an ancestor). The cell is
+        tinted by its PRIOR action (folded->grey, all-in->dark-red) and tagged
+        ``"—"`` — exactly the preflop chart's terminal treatment.
+      * ``off_path_reason`` — the reason code driving the tint + tooltip
+        (``"folded"`` / ``"all_in"`` / ``"blocked"`` when suppressed, or a
+        ``*_low_conf`` reason when the residual is shown-but-dimmed).
+      * ``low_confidence`` — the class is a NON-TERMINAL deviation rarely
+        reached on this line; its REAL strategy is SHOWN but DIMMED (opacity).
+
+    All default falsey so the concrete path (which does not yet thread off-path)
+    and any caller that omits them render exactly as before.
+    """
 
     hand_class: str
     row: int
     col: int
     summary: CellSummary
+    off_path: bool = False
+    off_path_reason: str | None = None
+    low_confidence: bool = False
 
 
 def _build_grid_summaries(
@@ -832,6 +891,158 @@ def _current_rvr_result(state: AppState) -> object | None:
     return rvr
 
 
+def _node_key_fields(snapshot: object) -> tuple[str, str] | None:
+    """Return ``(board_str, history)`` matching the per_history_strategy keys.
+
+    The vector-form RvR result keys every row by the lossless
+    ``<hole>|<board>|<street>|<history>`` infoset string (see
+    ``RangeVsRangeNashResult`` docstring). We recover the displayed node's
+    ``<board>`` and ``<history>`` by computing the canonical infoset key on the
+    snapshot state and splitting off the hole prefix — so the board/street/
+    history we feed the off-path walk is BYTE-FOR-BYTE the same shape the engine
+    emitted (both go through ``HUNLPoker.infoset_key``).
+
+    Returns ``None`` (-> the caller marks nothing) when no state resolves.
+    """
+    state_obj = _snapshot_state(snapshot)
+    if state_obj is None:
+        return None
+    from poker_solver.hunl import HUNLPoker
+
+    # The hole prefix is irrelevant to the (board, street, history) tail; any
+    # legal player index produces the same tail. Use the node's actor.
+    player = _snapshot_player(snapshot)
+    try:
+        key = HUNLPoker(state_obj.config).infoset_key(state_obj, player)
+    except Exception:  # noqa: BLE001 -- never let key recovery crash the matrix
+        return None
+    parts = key.split("|")
+    if len(parts) < 4:
+        return None
+    board_str = parts[1]
+    history = "|".join(parts[3:])
+    return board_str, history
+
+
+def _combo_hole_string(combo: tuple[Card, Card]) -> str:
+    """Render a combo as the Rust ``hole_string`` used to key per_history rows."""
+    from poker_solver.range_aggregator import _hole_string_rust
+
+    return _hole_string_rust(combo)
+
+
+def _class_off_path_reasons(
+    state: AppState,
+    rvr_result: object,
+    range_: RangeWithFreqs | None,
+    board: Sequence[Card],
+    matrix_player: int,
+) -> dict[str, str | None] | None:
+    """Project the per-combo SHOW-RESIDUAL off-path reasons onto hand classes.
+
+    Wires ``poker_solver.postflop_offpath.mark_off_path_with_reason`` (the
+    shipped policy this view CONSUMES) for the DISPLAYED node and collapses each
+    class's combos to a single cell reason:
+
+      * a class is SUPPRESSED (``off_path``) only when EVERY in-range,
+        non-blocked combo is out of hand (folded / all-in); the cell reason is
+        ``all_in`` when any such combo went all-in (the dark-red hue wins for
+        visual distinctness from folded grey — the core preflop-consistency
+        ask), else ``folded``;
+      * a class is ``low_confidence`` (residual SHOWN but dimmed) when at least
+        one combo is a ``*_low_conf`` deviation and NO combo is on-path;
+      * otherwise the class renders normally (``None``).
+
+    Board-only ``blocked`` is already handled by the existing blocked-cell path
+    (``summary.blocked``), so a class whose only off-path combos are blocked is
+    left to that path (reason ``None`` here).
+
+    Reads ``per_history_strategy`` off the RvR result (the production true-Nash
+    path stores a ``RangeVsRangeNashResult`` there). FAIL-SAFE: returns ``None``
+    (caller marks NOTHING) when the result has no per_history_strategy, the node
+    keys can't be recovered, or the displayed node is the root (history empty —
+    everyone is on-path there, no off-path to show).
+    """
+    phs = getattr(rvr_result, "per_history_strategy", None)
+    if not isinstance(phs, dict) or not phs:
+        return None  # aggregator-only result (no per-history rows) -> fail-safe
+
+    snapshot = _current_tree_snapshot(state)
+    fields = _node_key_fields(snapshot)
+    if fields is None:
+        return None
+    board_str, history = fields
+    # Root node: history empty -> nothing is off-path (no ancestor decision yet).
+    if history == "" or (history.count("/") == 0 and history == ""):
+        return None
+
+    from poker_solver.postflop_offpath import (
+        mark_off_path_with_reason,
+    )
+
+    # Hero-is-OOP: postflop the OOP seat (player 1) acts first on every street —
+    # the documented ``solve_range_vs_range_nash`` convention (hero OOP at
+    # hero_player == 1). The walk gates reach on the DISPLAYED player's own
+    # decisions, so hero_is_oop tracks the matrix player's seat.
+    hero_is_oop = matrix_player == 1
+
+    board_cards = set(board)
+    # Build the per-combo {hole_string -> reason} once for the whole node, with
+    # the displayed range as the hero weight map (only in-range, board-feasible
+    # combos contribute). A combo absent from the map weighs 0.
+    hero_range: dict[str, float] = {}
+    class_combos: dict[str, list[str]] = {}
+    for row in range(13):
+        for col in range(13):
+            hand_class = _hand_class_at(row, col)
+            for combo in _enumerate_combos_for_class(hand_class):
+                if range_ is None or range_.frequency_of(combo) <= 0.0:
+                    continue
+                if combo[0] in board_cards or combo[1] in board_cards:
+                    continue  # board-blocked -> handled by the blocked path
+                hole = _combo_hole_string(combo)
+                hero_range[hole] = float(range_.frequency_of(combo))
+                class_combos.setdefault(hand_class, []).append(hole)
+
+    if not hero_range:
+        return None
+
+    try:
+        reasons = mark_off_path_with_reason(
+            phs,
+            hero_range,
+            board=board_str,
+            history=history,
+            hero_is_oop=hero_is_oop,
+            combos=list(hero_range.keys()),
+        )
+    except Exception:  # noqa: BLE001 -- the policy fails safe; so do we
+        return None
+
+    out: dict[str, str | None] = {}
+    for hand_class, holes in class_combos.items():
+        combo_reasons = [reasons.get(h) for h in holes]
+        # On-path wins: if ANY combo is on-path (None) the class renders normally.
+        if any(r is None for r in combo_reasons):
+            out[hand_class] = None
+            continue
+        suppress = [r for r in combo_reasons if is_suppress_reason(r)]
+        # Treat board-blocked-only suppression as "not off-path here" (the
+        # blocked-cell path owns it); require a folded/all_in to suppress.
+        terminal = [r for r in suppress if r in ("folded", "all_in")]
+        if terminal:
+            # all_in hue wins for visual distinctness from folded grey.
+            out[hand_class] = "all_in" if "all_in" in terminal else "folded"
+            continue
+        if any(is_low_confidence_reason(r) for r in combo_reasons):
+            # SHOW the residual but DIM it (pick a representative reason).
+            lc = next(r for r in combo_reasons if is_low_confidence_reason(r))
+            out[hand_class] = lc
+            continue
+        out[hand_class] = None
+    return out
+
+
 def _build_grid_summaries_rvr(
     state: AppState,
     rvr_result: object,
@@ -852,6 +1063,36 @@ def _build_grid_summaries_rvr(
     """
     per_class = getattr(rvr_result, "per_class_strategy", {})
     board_cards = set(board)
+
+    # SHOW-RESIDUAL off-path projection for the DISPLAYED node (the production
+    # postflop path). FAILs SAFE — every class reads ``None`` (rendered
+    # normally) — at the root, on an aggregator-only result, or when the node
+    # keys can't be recovered. Computed ONCE for the whole grid.
+    matrix_player = _matrix_player(state, _current_tree_snapshot(state))
+    off_reasons = (
+        _class_off_path_reasons(state, rvr_result, range_, board, matrix_player)
+        or {}
+    )
+
+    def _attach_off_path(cell: _CellRender) -> _CellRender:
+        reason = off_reasons.get(cell.hand_class)
+        # Never override a board-blocked / out-of-range / empty cell — those
+        # have their own dedicated rendering; off-path tinting only applies to
+        # in-range, action-bearing cells.
+        if (
+            cell.summary.blocked
+            or cell.summary.out_of_range
+            or cell.summary.empty
+        ):
+            return cell
+        if is_suppress_reason(reason):
+            cell.off_path = True
+            cell.off_path_reason = reason
+        elif is_low_confidence_reason(reason):
+            cell.low_confidence = True
+            cell.off_path_reason = reason
+        return cell
+
     rendered: list[_CellRender] = []
     for row in range(13):
         for col in range(13):
@@ -871,8 +1112,10 @@ def _build_grid_summaries_rvr(
                 summary.empty = True
                 summary.out_of_range = True
                 rendered.append(
-                    _CellRender(
-                        hand_class=hand_class, row=row, col=col, summary=summary
+                    _attach_off_path(
+                        _CellRender(
+                            hand_class=hand_class, row=row, col=col, summary=summary
+                        )
                     )
                 )
                 continue
@@ -883,8 +1126,10 @@ def _build_grid_summaries_rvr(
                 # out). Mark blocked so the user sees a clear signal.
                 summary.blocked = True
                 rendered.append(
-                    _CellRender(
-                        hand_class=hand_class, row=row, col=col, summary=summary
+                    _attach_off_path(
+                        _CellRender(
+                            hand_class=hand_class, row=row, col=col, summary=summary
+                        )
                     )
                 )
                 continue
@@ -905,7 +1150,11 @@ def _build_grid_summaries_rvr(
                 summary.call = call / total
                 summary.raise_ = raise_ / total
             rendered.append(
-                _CellRender(hand_class=hand_class, row=row, col=col, summary=summary)
+                _attach_off_path(
+                    _CellRender(
+                        hand_class=hand_class, row=row, col=col, summary=summary
+                    )
+                )
             )
     return rendered
 
@@ -920,17 +1169,35 @@ _LABEL_COLOR: str = "var(--ps-cell-label)"
 _FADED_COLOR: str = "var(--ps-faded)"
 
 
-def _cell_style(summary: CellSummary) -> str:
+def _cell_style(summary: CellSummary, cell: _CellRender | None = None) -> str:
     color = cell_color(summary)
+    # SHOW-RESIDUAL off-path tinting (consistent with the preflop chart):
+    #   * a SUPPRESSED (out-of-hand) cell takes its PRIOR-action tint — folded
+    #     reads grey, all-in reads dark-red (``off_path_cell_css``) — so the two
+    #     terminal situations are VISUALLY OPPOSITE, not one flat grey;
+    #   * a low-confidence residual KEEPS its real RYG strategy color (computed
+    #     above) and is dimmed via opacity below — the user still reads the
+    #     solver's real best-response, just faded.
+    opacity = "1"
+    if cell is not None and cell.off_path:
+        color = off_path_cell_css(cell.off_path_reason)
+    elif cell is not None and cell.low_confidence:
+        opacity = off_path_cell_opacity(cell.off_path_reason)
     # F04: blocked / out-of-range / empty cells return the neutral grey
     # sentinel from ``cell_color`` (``#3a3a3a``, test-locked). That value is
     # a NEUTRAL, not a strategy color, so re-route it through the theme var
     # here — the only place it reaches the DOM — so the faded cell tracks the
     # active theme (light-grey on light, near-black on dark) and its tag text
     # stays legible. ``cell_color`` itself is untouched (unit-tested).
-    if summary.blocked or summary.out_of_range or summary.empty:
+    # An off-path SUPPRESS tint must NOT be overwritten by the faded sentinel
+    # (a folded/all-in cell is in-range, so it never hits these branches), but
+    # we guard explicitly so the tint always wins.
+    is_offpath_suppress = cell is not None and cell.off_path
+    if not is_offpath_suppress and (
+        summary.blocked or summary.out_of_range or summary.empty
+    ):
         color = "var(--ps-faded)"
-    elif summary.fold + summary.call + summary.raise_ <= 0.0:
+    elif not is_offpath_suppress and summary.fold + summary.call + summary.raise_ <= 0.0:
         # F04 round 2: an IN-RANGE cell with no strategy mass (no solve yet,
         # or no strategy entry for this infoset) blends to rgb(0,0,0) in
         # ``cell_color`` — pure black, the default-range "MIX" look. That is
@@ -943,7 +1210,13 @@ def _cell_style(summary: CellSummary) -> str:
         color = "var(--ps-cell-bg)"
     text_color = _LABEL_COLOR
     extras = ""
-    if summary.blocked:
+    if is_offpath_suppress:
+        # SUPPRESSED (out-of-hand) cell: faded label so it reads "not in the
+        # hand" rather than an actionable strategy (matches the preflop chart's
+        # ``--ps-text-fainter`` label for terminal cells). The PRIOR-action tint
+        # already encodes folded (grey) vs all-in (dark-red).
+        text_color = "var(--ps-text-fainter)"
+    elif summary.blocked:
         # Slashed diagonal pattern overlay per spec §3.3 + postflop-solver
         # convention (cited in ``competitor_ui_deep_dive.md`` §Honorable
         # mentions). Linear-gradient stripes are CSS-only — no third-party.
@@ -957,6 +1230,7 @@ def _cell_style(summary: CellSummary) -> str:
     return (
         f"width:{_CELL_PX}px;height:{_CELL_PX}px;background:{color};"
         f"color:{text_color};border:1px solid var(--ps-cell-border);"
+        f"opacity:{opacity};"
         f"display:flex;flex-direction:column;justify-content:space-between;"
         f"padding:3px 4px;font-size:11px;cursor:pointer{extras}"
     )
@@ -1267,11 +1541,25 @@ def _render_matrix_body(state: AppState, ui_mod: Any) -> None:
                 # `.props("data-marker=matrix-cell,matrix-cell-AKs")` set a
                 # Quasar prop instead and never populated _markers, so all
                 # five smoke tests that look up `matrix-cell` would assert 0.
+                # SHOW-RESIDUAL off-path markers (consistent with the preflop
+                # chart's ``preflop-chart-cell-{folded,allin,lowconf}``):
+                #   * SUPPRESSED (folded / all_in) -> ``range-matrix-cell-offpath``
+                #     + a reason-specific ``range-matrix-cell-{folded,allin}`` so
+                #     folded (grey) vs all-in (dark-red) are independently
+                #     addressable (the core preflop-consistency ask);
+                #   * a dimmed low-confidence residual -> ``range-matrix-cell-lowconf``.
                 cell_marker = f"matrix-cell matrix-cell-{cell.hand_class}"
+                if cell.off_path:
+                    cell_marker = (
+                        f"{cell_marker} range-matrix-cell-offpath "
+                        f"{off_path_cell_marker(cell.off_path_reason)}"
+                    )
+                elif cell.low_confidence:
+                    cell_marker = f"{cell_marker} range-matrix-cell-lowconf"
                 cell_el_builder = (
                     ui_mod.element("div")
                     .mark(cell_marker)
-                    .style(_cell_style(cell.summary))
+                    .style(_cell_style(cell.summary, cell))
                 )
                 if cell.summary.blocked or cell.summary.has_blocker:
                     # Smoke 15 (X2): blocker cells expose a `blocker-overlay`
@@ -1290,18 +1578,33 @@ def _render_matrix_body(state: AppState, ui_mod: Any) -> None:
                             "color:var(--ps-text-fainter)"
                         )
                     else:
-                        tag = _cell_tag(cell.summary)
+                        tag = _cell_tag(cell.summary, cell)
                         if tag and _show_frequencies(state):
-                            ui_mod.label(tag).style(
-                                "font-family:Menlo,Consolas,monospace;"
-                                "font-size:10px;align-self:flex-end;"
-                                "color:var(--ps-cell-tag)"
-                                if not (cell.summary.blocked)
-                                else "font-family:Menlo,Consolas,monospace;"
-                                "font-size:10px;align-self:flex-end;"
-                                "color:var(--ps-cell-tag-blocked)"
-                            )
-                    ui_mod.tooltip(_tooltip_text(cell.hand_class, cell.summary))
+                            # Suppressed (out-of-hand) cells get the faded tag
+                            # color (matching the preflop chart); the "—" already
+                            # signals out-of-hand. Everything else keeps its
+                            # normal tag color (a low-conf residual keeps its real
+                            # R/C/F tag — only the opacity dims it).
+                            if cell.off_path:
+                                tag_style = (
+                                    "font-family:Menlo,Consolas,monospace;"
+                                    "font-size:10px;align-self:flex-end;"
+                                    "color:var(--ps-text-fainter)"
+                                )
+                            elif cell.summary.blocked:
+                                tag_style = (
+                                    "font-family:Menlo,Consolas,monospace;"
+                                    "font-size:10px;align-self:flex-end;"
+                                    "color:var(--ps-cell-tag-blocked)"
+                                )
+                            else:
+                                tag_style = (
+                                    "font-family:Menlo,Consolas,monospace;"
+                                    "font-size:10px;align-self:flex-end;"
+                                    "color:var(--ps-cell-tag)"
+                                )
+                            ui_mod.label(tag).style(tag_style)
+                    ui_mod.tooltip(_tooltip_text(cell.hand_class, cell.summary, cell))
                     cell_el.on(
                         "click",
                         _on_cell_click(state, cell.hand_class, _inspector_slot.refresh),
