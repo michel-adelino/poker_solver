@@ -157,6 +157,33 @@ dominated-hand EVs that pin at 0 / >pot under-convergence (§5), so they must be
 run at convergence-grade iters to be trustworthy. Pairs with §3b (perf) + §3c
 (validation).
 
+**Update 2026-06-02 — refined scope (investigation, off `e9c6e01`):** the values
+already EXIST mid-solve and are discarded, exactly like the reach vectors were.
+Both kernels build per-action EV every iteration — `preflop_rvr.rs:~1061`
+(`action_values`) → `:~1084` (`node_values`); `dcfr_vector.rs:~2186` → `:~2228` —
+feed the regret update, then drop them. The infoset structs persist only
+`regret`+`strategy_sum`. **Minimal additive export (mirror the reach-export
+pattern):** add a reach-weighted `action_value_sum: Vec<f64>` accumulator to
+`VectorInfosetData` (`preflop_rvr.rs:~851`) and the postflop infoset struct
+(alongside `strategy_sum`), accumulate at the existing `node_values` site, divide
+at emit, and add `per_history_action_ev` (postflop) / `per_class_action_ev` +
+`per_class_ev` (preflop) to the binding output dicts (`lib.rs:~794`/`~884`).
+**Gate behind a `CFR_EXPORT_EV` env flag (default-OFF)** — precedent
+`CFR_TERMINAL_IE`/`CFR_TURNLEAF_IE`/`CFR_SUIT_ISO`; adds ~1 `Vec`/infoset
+(≈ doubles `strategy_sum` mem), bit-identical strategy output when off. Unblocks
+BOTH the `ev_mbb=0.0` hardcode (`range_matrix.py:~1062`) AND the waiting
+`per_class_ev` slot in `preflop_chart.py:~1838` ("EV: (not exported by engine
+in v1.x)"). **NEW use case — deviation EV gap:** the off-path SHOW-RESIDUAL work
+(`poker_solver/{preflop,postflop}_offpath.py`, shipped origin `639378b`) shows the
+residual strategy on off-path lines; the per-action EV + on-policy `node_value`
+would let the GUI show "EV of the deviation vs the optimal" — the headline for
+"is this a near-indifference (mixed optimum, deviating is cheap) or a real leak."
+Note: class169 preflop backend yields per-CLASS EV (uniform within a class), fine
+for the leak headline. **GUI ships an interim proxy without this** — strategy
+mixedness/entropy (a mixed optimum ⇒ near-indifferent; a pure optimum ⇒ clear
+preference) is derivable from data already in hand and flags close-vs-leak
+qualitatively (no mBB magnitude until this export lands).
+
 ### 3e. Bake off-path→fold into blueprint generation (LOW priority)
 
 The blueprint shards carry CFR's untrained **off-path** strategies: a hand can
