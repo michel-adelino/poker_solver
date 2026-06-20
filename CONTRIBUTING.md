@@ -1,9 +1,9 @@
 # Contributing to poker_solver
 
 `poker_solver` is a Texas Hold'em equity calculator and GTO solver with a
-Python reference tier and a Rust performance tier. It is a personal solo
-build aiming at PioSolver-class HU local solving on a MacBook; surface
-area is small and design choices are deliberately load-bearing.
+Python reference tier and a Rust performance tier, aimed at PioSolver-class
+heads-up local solving. Surface area is small and design choices are
+deliberately load-bearing.
 
 Before opening anything non-trivial, please read:
 
